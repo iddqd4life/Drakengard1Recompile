@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from build_paths import executable_command, recompiler_executable
+from build_paths import executable_command, recompiler_executable, relative_to_root
 from intake import fingerprint, inspect_elf, ROOT
 
 TOOL_COMMIT = "eb8688b2fd191129f103a39543002c005b33409c"
@@ -71,15 +71,15 @@ def main(argv=None):
         run.mkdir(parents=True)
         config = run / "config.toml"
         config.write_text('[general]\n'
-            f'input = "{args.input.resolve().as_posix()}"\n'
-            f'ghidra_output = "{map_path.as_posix()}"\n'
-            f'output = "{output.as_posix()}"\n'
+            f'input = "{relative_to_root(args.input, ROOT)}"\n'
+            f'ghidra_output = "{relative_to_root(map_path, ROOT)}"\n'
+            f'output = "{relative_to_root(output, ROOT)}"\n'
             'single_file_output = false\nlow_memory_mode = true\noutput_worker_threads = 1\n'
             'patch_syscalls = false\npatch_cop0 = false\npatch_cache = false\n'
             'stubs = []\nskip = []\n', encoding="utf-8")
         with (run / "recompiler.log").open("x", encoding="utf-8") as log:
-            result = subprocess.run(executable_command(exe) + [str(config)], stdout=log,
-                                    stderr=subprocess.STDOUT, timeout=300, cwd=ROOT)
+            result = subprocess.run(executable_command(exe) + [relative_to_root(config, ROOT)],
+                                    stdout=log, stderr=subprocess.STDOUT, timeout=300, cwd=ROOT)
         if fingerprint(args.input)["sha256"] != expected("elf"):
             raise ValueError("ELF changed during lift")
         print(f"Recompiler exit {result.returncode}; local log: {run / 'recompiler.log'}")

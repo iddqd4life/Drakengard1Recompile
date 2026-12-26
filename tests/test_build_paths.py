@@ -35,6 +35,14 @@ class BuildPathTests(unittest.TestCase):
             runner.unlink()
             self.assertEqual(build_paths.runner_executable(root, windows=True), release)
 
+    def test_relative_to_root_keeps_repo_paths_relative_and_outside_absolute(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "Рабочий стол/kit"
+            inside = root / "work/functions.csv"
+            outside = Path(directory) / "other/file.csv"
+            self.assertEqual(build_paths.relative_to_root(inside, root), "work/functions.csv")
+            self.assertEqual(build_paths.relative_to_root(outside, root), outside.resolve().as_posix())
+
     @unittest.skipIf(os.name == "nt", "Windows runs .exe files directly")
     def test_cross_build_executable_uses_wine_when_available(self):
         exe = Path("/tmp/tool.exe")
