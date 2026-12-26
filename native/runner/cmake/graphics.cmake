@@ -723,6 +723,8 @@ file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/private_headers/runtime/gs/gs_fronten
 target_include_directories(ps2_runtime BEFORE PRIVATE "${gs_backend_include}")
 
 file(READ "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/gs/gs_frontend.cpp" frontend_source)
+include("${CMAKE_CURRENT_LIST_DIR}/gif_image2.cmake")
+drakengard_enable_gif_image2_frontend(frontend_source)
 drakengard_replace_pinned(frontend_source "${gs_pinned_decl}" "${gs_owned_decl}" "GS frontend CPU backend include")
 drakengard_replace_pinned(frontend_source
     "void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)\n{"
@@ -778,8 +780,8 @@ drakengard_replace_pinned(frontend_source
     "        else if (flg == GIF_FMT_REGLIST)\n        {\n            const drakengard::GsCpuPhaseScope cpuReglist(drakengard::GsCpuPhase::Reglist);"
     "GS frontend reglist CPU phase scope")
 drakengard_replace_pinned(frontend_source
-    "        else if (flg == GIF_FMT_IMAGE)\n        {\n            uint32_t imageBytes = nloop * 16;\n            if (offset + imageBytes > sizeBytes)\n                imageBytes = sizeBytes - offset;\n            processImageData(data + offset, imageBytes);\n            offset += imageBytes;\n        }"
-    "        else if (flg == GIF_FMT_IMAGE)\n        {\n            const drakengard::GsCpuPhaseScope cpuImageData(drakengard::GsCpuPhase::ImageData);\n            uint32_t imageBytes = nloop * 16;\n            if (offset + imageBytes > sizeBytes)\n                imageBytes = sizeBytes - offset;\n            processImageData(data + offset, imageBytes);\n            offset += imageBytes;\n        }"
+    "        else if (flg == GIF_FMT_IMAGE || flg == GIF_FMT_IMAGE2)\n        {\n            uint32_t imageBytes = nloop * 16;\n            if (offset + imageBytes > sizeBytes)\n                imageBytes = sizeBytes - offset;\n            processImageData(data + offset, imageBytes);\n            offset += imageBytes;\n        }"
+    "        else if (flg == GIF_FMT_IMAGE || flg == GIF_FMT_IMAGE2)\n        {\n            const drakengard::GsCpuPhaseScope cpuImageData(drakengard::GsCpuPhase::ImageData);\n            uint32_t imageBytes = nloop * 16;\n            if (offset + imageBytes > sizeBytes)\n                imageBytes = sizeBytes - offset;\n            processImageData(data + offset, imageBytes);\n            offset += imageBytes;\n        }"
     "GS frontend image data CPU phase scope")
 drakengard_replace_pinned(frontend_source
     "void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)\n{"
@@ -1190,6 +1192,7 @@ set_property(TARGET ps2_runtime PROPERTY SOURCES "${runtime_sources}")
 target_sources(ps2_runtime PRIVATE "${frontend_file}")
 
 file(READ "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp" arbiter_source)
+drakengard_enable_gif_image2_arbiter(arbiter_source)
 drakengard_replace_pinned(arbiter_source
     "void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl)\n{"
     "void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl)\n{\n    const drakengard::GsFeTimeScope feProfile(drakengard::GsFeCat::ArbiterSubmit);\n    if (data && sizeBytes >= 16u && m_processFn && ((pathId == GifPathId::Path1 && !path2DirectHl) || pathId == GifPathId::Path2) && m_queue.empty() &&\n        !drakengard::gsPath1CaptureNeedsCopiedIdentity() &&\n        !drakengard::caimVifTrace.needsGifRelay(unsigned(pathId), data, sizeBytes)) {\n        drakengard::GsGifPacketScope packetScope(unsigned(pathId), data, sizeBytes);\n        drakengard::CaimGifConsumerScope caimPacket(data, sizeBytes);\n        { const drakengard::GsFeTimeScope feProcess(drakengard::GsFeCat::GifProcess); m_processFn(data, sizeBytes); }\n        return;\n    }"

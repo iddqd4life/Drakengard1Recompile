@@ -132,6 +132,10 @@ function(drakengard_prepare_micro_vf0 upstream_root output)
         drakengard_adapt_pending_write_slots(next)
     endif()
     set(next "#include \"vu_xgkick.h\"\n#include \"vu_exec_plan.h\"\n#include <bit>\n#include \"caim_vif_trace.h\"\n#include \"vu_micro_vf0.h\"\n#include \"gs_path1_capture.h\"\n#include \"native_phase_time.h\"\n#include \"vif1_phase_time.h\"\n${next}")
+    drakengard_replace_pinned(next
+        "            else if (format == 2u)\n                tagBytes += static_cast<uint64_t>(nloop) * 16u;"
+        "            else if (format == 2u || format == 3u)\n                tagBytes += static_cast<uint64_t>(nloop) * 16u;"
+        "micro VU XGKICK IMAGE2 size")
     drakengard_adapt_vu_operand_normalizer(next)
     drakengard_adapt_vu_decode_profile(next)
     drakengard_adapt_vu_hot_profile(next)

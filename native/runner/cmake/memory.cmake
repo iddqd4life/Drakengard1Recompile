@@ -2,6 +2,8 @@
 # Route reviewed EE register accesses through the strict IOP/firmware devices.
 # Keep diagnostics and the original fallback for accesses those devices do not own.
 file(READ "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/ps2_memory.cpp" memory_original)
+include("${CMAKE_CURRENT_LIST_DIR}/gif_image2.cmake")
+drakengard_enable_gif_image2_memory(memory_original)
 include("${REPO_ROOT}/native/runner/cmake/spr.cmake")
 set(spr_write_entry "bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)\n{")
 set(spr_read_entry "uint32_t PS2Memory::readIORegister(uint32_t address)\n{")

@@ -162,9 +162,31 @@ else()
 endif()
 if(EXISTS "${vu_root}/ps2xRuntime/include/runtime/gs/gs_types.h")
     include(../runner/cmake/gs_progressive_types.cmake)
+    include(../runner/cmake/gif_image2.cmake)
     set(gs_progressive_private "${CMAKE_CURRENT_BINARY_DIR}/private_headers")
     drakengard_generate_progressive_gs_types(
         "${vu_root}/ps2xRuntime/include/runtime/gs/gs_types.h" "${gs_progressive_private}")
+    set(gif_image_frontend "${CMAKE_CURRENT_BINARY_DIR}/private_gif_image2_GsFrontend.cpp")
+    file(READ "${vu_root}/ps2xRuntime/src/lib/gs/gs_frontend.cpp" gif_image_frontend_source)
+    drakengard_enable_gif_image2_frontend(gif_image_frontend_source)
+    file(CONFIGURE OUTPUT "${gif_image_frontend}" CONTENT "${gif_image_frontend_source}" @ONLY)
+    set(gif_image_arbiter "${CMAKE_CURRENT_BINARY_DIR}/private_gif_image2_GifArbiter.cpp")
+    file(READ "${vu_root}/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp" gif_image_arbiter_source)
+    drakengard_enable_gif_image2_arbiter(gif_image_arbiter_source)
+    file(CONFIGURE OUTPUT "${gif_image_arbiter}" CONTENT "${gif_image_arbiter_source}" @ONLY)
+    set(gif_image_memory "${CMAKE_CURRENT_BINARY_DIR}/private_gif_image2_Memory.cpp")
+    file(READ "${vu_root}/ps2xRuntime/src/lib/ps2_memory.cpp" gif_image_memory_source)
+    drakengard_enable_gif_image2_memory(gif_image_memory_source)
+    file(CONFIGURE OUTPUT "${gif_image_memory}" CONTENT "${gif_image_memory_source}" @ONLY)
+    add_executable(gs_gif_image2 gs_gif_image2_tests.cpp "${gif_image_frontend}"
+        "${gif_image_arbiter}" "${vu_root}/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp"
+        "${vu_root}/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp" "${gif_image_memory}"
+        "${vu_root}/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp")
+    target_include_directories(gs_gif_image2 BEFORE PRIVATE "${gs_progressive_private}"
+        ../runner "${vu_root}/ps2xRuntime/include" "${vu_root}/ps2xRuntime/src/lib"
+        "${vu_root}/ps2xRuntime/src/lib/gs" "${vu_root}/ps2xRuntime/src/lib/Kernel")
+    target_link_libraries(gs_gif_image2 PRIVATE Threads::Threads)
+    add_test(NAME gs_gif_image2_upload COMMAND gs_gif_image2)
     add_executable(gs_progressive_source gs_progressive_source_tests.cpp)
     target_include_directories(gs_progressive_source BEFORE PRIVATE
         "${gs_progressive_private}" ../runner "${vu_root}/ps2xRuntime/include")
