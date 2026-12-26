@@ -190,9 +190,26 @@ void testMenuDrawOverlay() {
             bool changed = false;
             static const char* axisNames[] = {"LX", "LY", "RX", "RY"};
             text(32, 100, TextFormat("Profile: %s", settings.active.c_str()));
-            if (button({32, 126, 40, 26}, "-")) { profile.device = std::max(0, profile.device - 1); changed = true; }
-            text(82, 131, TextFormat("Device %d", profile.device));
-            if (button({180, 126, 40, 26}, "+")) { profile.device = std::min(3, profile.device + 1); changed = true; }
+            const auto stepDevice = [&](int delta) {
+                std::string next = profile.device;
+                if (isKeyboardDevice(next)) {
+                    if (delta > 0) next = "gamepad0";
+                } else {
+                    int index = gamepadIndex(next);
+                    if (delta < 0 && index <= 0) next = "keyboard";
+                    else next = "gamepad" + std::to_string(std::max(0, index + delta));
+                }
+                if (next != profile.device) {
+                    const auto axes = profile.axes;
+                    profile = ControlSettings::defaultProfile(next);
+                    profile.axes = axes;
+                    captureType = captureIndex = -1;
+                    changed = true;
+                }
+            };
+            if (button({32, 126, 40, 26}, "-")) stepDevice(-1);
+            text(82, 131, TextFormat("Device %s", profile.device.c_str()));
+            if (button({180, 126, 40, 26}, "+")) stepDevice(1);
             for (int i=0;i<4;++i) {
                 auto& a = profile.axes[i]; const int y=170+i*58;
                 text(32,y+4,axisNames[i],16);
@@ -208,36 +225,38 @@ void testMenuDrawOverlay() {
             if (!error.empty()) text(32, 414, error, 14);
         } else {
             static const char* names[]={"select","l3","r3","start","dpad_up","dpad_right","dpad_down","dpad_left","l2","r2","l1","r1","triangle","circle","cross","square","lx negative","lx positive","ly negative","ly positive","rx negative","rx positive","ry negative","ry positive"};
-            static const drakengard::PadToken tokens[]={drakengard::PadToken::SELECT,drakengard::PadToken::L3,drakengard::PadToken::R3,drakengard::PadToken::START,drakengard::PadToken::DPAD_UP,drakengard::PadToken::DPAD_RIGHT,drakengard::PadToken::DPAD_DOWN,drakengard::PadToken::DPAD_LEFT,drakengard::PadToken::L2,drakengard::PadToken::R2,drakengard::PadToken::L1,drakengard::PadToken::R1,drakengard::PadToken::NORTH,drakengard::PadToken::EAST,drakengard::PadToken::SOUTH,drakengard::PadToken::WEST,drakengard::PadToken::LX_NEG,drakengard::PadToken::LX_POS,drakengard::PadToken::LY_NEG,drakengard::PadToken::LY_POS,drakengard::PadToken::RX_NEG,drakengard::PadToken::RX_POS,drakengard::PadToken::RY_NEG,drakengard::PadToken::RY_POS};
+            static const drakengard::PadToken tokens[]={drakengard::PadToken::SOUTH,drakengard::PadToken::EAST,drakengard::PadToken::NORTH,drakengard::PadToken::WEST,drakengard::PadToken::DPAD_UP,drakengard::PadToken::DPAD_DOWN,drakengard::PadToken::DPAD_LEFT,drakengard::PadToken::DPAD_RIGHT,drakengard::PadToken::START,drakengard::PadToken::SELECT,drakengard::PadToken::L1,drakengard::PadToken::R1,drakengard::PadToken::L2,drakengard::PadToken::R2,drakengard::PadToken::L3,drakengard::PadToken::R3};
             static std::string error;
             auto settings = configManager ? configManager->snapshot().controls : ControlSettings::defaults();
             auto profileIt = settings.profiles.find(settings.active);
             if (profileIt == settings.profiles.end()) { text(32, 120, "Control profile unavailable"); return; }
             auto& p = profileIt->second;
-            text(32,94,"Scroll rows | click Key or Pad to capture");
+            const bool keyboard = isKeyboardDevice(p.device);
+            text(32,94,keyboard?"Scroll rows | click binding to capture key":"Scroll rows | click binding to capture pad button or axis");
             bindingScroll=std::clamp(bindingScroll-(int)GetMouseWheelMove(),0,9);
             for(int row=0;row<15;++row) { int i=row+bindingScroll, y=120+row*24; if(i>=24) break;
                 auto& b=i<16?p.buttons[i]:p.directions[(i-16)/2][(i-16)%2];
                 text(32,y+4,names[i],14);
-                if(button({160.f,float(y),170,22}, captureType==0&&captureIndex==i?"Press key...":TextFormat("Key: %s",std::string(drakengard::controlKeyName(b.key)).c_str()))) {captureType=0;captureIndex=i;axisCaptureArmed.fill(false);}
-                if(button({338.f,float(y),190,22}, captureType==1&&captureIndex==i?"Press pad...":TextFormat("Pad: %s",std::string(drakengard::padTokenName(b.pad)).c_str()))) {captureType=1;captureIndex=i;axisCaptureArmed.fill(false);axisCaptureInitialized=false;}
+                if(button({160.f,float(y),260,22}, captureIndex==i?(keyboard?"Press key...":"Press pad..."):TextFormat("Binding: %s",std::string(drakengard::bindingName(b)).c_str()))) {
+                    captureType=keyboard?0:1;captureIndex=i;axisCaptureArmed.fill(false);axisCaptureInitialized=false;
+                }
             }
             if(captureType>=0 && button({548,94,90,24},"Cancel")) { captureType=captureIndex=-1; axisCaptureArmed.fill(false); axisCaptureInitialized=false; }
-            const int dev=p.device;
+            const int dev=gamepadIndex(p.device);
             constexpr int axes[]={GAMEPAD_AXIS_LEFT_X,GAMEPAD_AXIS_LEFT_Y,GAMEPAD_AXIS_RIGHT_X,GAMEPAD_AXIS_RIGHT_Y};
             if (captureType == 1 && !axisCaptureInitialized) {
-                if (IsGamepadAvailable(dev)) {
+                if (dev>=0 && IsGamepadAvailable(dev)) {
                     for (int i=0;i<4;++i)
                         axisCaptureArmed[i] = std::abs(GetGamepadAxisMovement(dev, axes[i])) <= .4f;
                     axisCaptureInitialized = true;
                 }
             }
-            if(captureType==0) { for(int key=GetKeyPressed();key;key=GetKeyPressed()) if(key!=KEY_F10) {auto mapped=hostControlKeyFromRaylibKey(key); if(mapped!=drakengard::ControlKey::None && captureIndex>=0 && captureIndex<24) { auto& b=captureIndex<16?p.buttons[captureIndex]:p.directions[(captureIndex-16)/2][(captureIndex-16)%2]; b.key=mapped; if(configManager && configManager->updateControls(settings,&error)) error.clear(); bindingCaptureCompleted=true; captureType=captureIndex=-1; axisCaptureArmed.fill(false); axisCaptureInitialized=false; break; }}}
-            if(captureType==1 && captureIndex>=0&&captureIndex<24) {
+            if(captureType==0) { for(int key=GetKeyPressed();key;key=GetKeyPressed()) if(key!=KEY_F10) {auto mapped=hostControlKeyFromRaylibKey(key); if(mapped!=drakengard::ControlKey::None && captureIndex>=0 && captureIndex<24) { auto& b=captureIndex<16?p.buttons[captureIndex]:p.directions[(captureIndex-16)/2][(captureIndex-16)%2]; b=mapped; if(configManager && configManager->updateControls(settings,&error)) error.clear(); bindingCaptureCompleted=true; captureType=captureIndex=-1; axisCaptureArmed.fill(false); axisCaptureInitialized=false; break; }}}
+            if(captureType==1 && captureIndex>=0&&captureIndex<24 && dev>=0) {
                 constexpr int pads[]={GAMEPAD_BUTTON_RIGHT_FACE_DOWN,GAMEPAD_BUTTON_RIGHT_FACE_RIGHT,GAMEPAD_BUTTON_RIGHT_FACE_UP,GAMEPAD_BUTTON_RIGHT_FACE_LEFT,GAMEPAD_BUTTON_LEFT_FACE_UP,GAMEPAD_BUTTON_LEFT_FACE_DOWN,GAMEPAD_BUTTON_LEFT_FACE_LEFT,GAMEPAD_BUTTON_LEFT_FACE_RIGHT,GAMEPAD_BUTTON_MIDDLE_RIGHT,GAMEPAD_BUTTON_MIDDLE_LEFT,GAMEPAD_BUTTON_LEFT_TRIGGER_1,GAMEPAD_BUTTON_RIGHT_TRIGGER_1,GAMEPAD_BUTTON_LEFT_TRIGGER_2,GAMEPAD_BUTTON_RIGHT_TRIGGER_2,GAMEPAD_BUTTON_LEFT_THUMB,GAMEPAD_BUTTON_RIGHT_THUMB};
                 bool done=false;
-                if(IsGamepadAvailable(dev)) for(int i=0;i<16;++i) if(IsGamepadButtonPressed(dev,pads[i])) { static const drakengard::PadToken buttonTokens[]={drakengard::PadToken::SOUTH,drakengard::PadToken::EAST,drakengard::PadToken::NORTH,drakengard::PadToken::WEST,drakengard::PadToken::DPAD_UP,drakengard::PadToken::DPAD_DOWN,drakengard::PadToken::DPAD_LEFT,drakengard::PadToken::DPAD_RIGHT,drakengard::PadToken::START,drakengard::PadToken::SELECT,drakengard::PadToken::L1,drakengard::PadToken::R1,drakengard::PadToken::L2,drakengard::PadToken::R2,drakengard::PadToken::L3,drakengard::PadToken::R3}; auto& b=captureIndex<16?p.buttons[captureIndex]:p.directions[(captureIndex-16)/2][(captureIndex-16)%2]; b.pad=buttonTokens[i]; if(configManager && configManager->updateControls(settings,&error)) error.clear(); bindingCaptureCompleted=true; captureType=captureIndex=-1; axisCaptureArmed.fill(false); axisCaptureInitialized=false; done=true; break; }
-                if(!done&&IsGamepadAvailable(dev)) for(int i=0;i<4;++i) {float v=GetGamepadAxisMovement(dev,axes[i]); if (!axisCaptureArmed[i] && std::abs(v) <= .4f) axisCaptureArmed[i] = true; if(axisCaptureArmed[i]&&std::abs(v)>.6f){auto& b=captureIndex<16?p.buttons[captureIndex]:p.directions[(captureIndex-16)/2][(captureIndex-16)%2]; b.pad=static_cast<drakengard::PadToken>(static_cast<int>(drakengard::PadToken::LX_NEG)+i*2+(v>0));if(configManager && configManager->updateControls(settings,&error)) error.clear(); bindingCaptureCompleted=true; captureType=captureIndex=-1; axisCaptureArmed.fill(false); axisCaptureInitialized=false;break;}}
+                if(IsGamepadAvailable(dev)) for(int i=0;i<16;++i) if(IsGamepadButtonPressed(dev,pads[i])) { auto& b=captureIndex<16?p.buttons[captureIndex]:p.directions[(captureIndex-16)/2][(captureIndex-16)%2]; b=tokens[i]; if(configManager && configManager->updateControls(settings,&error)) error.clear(); bindingCaptureCompleted=true; captureType=captureIndex=-1; axisCaptureArmed.fill(false); axisCaptureInitialized=false; done=true; break; }
+                if(!done&&IsGamepadAvailable(dev)) for(int i=0;i<4;++i) {float v=GetGamepadAxisMovement(dev,axes[i]); if (!axisCaptureArmed[i] && std::abs(v) <= .4f) axisCaptureArmed[i] = true; if(axisCaptureArmed[i]&&std::abs(v)>.6f){auto& b=captureIndex<16?p.buttons[captureIndex]:p.directions[(captureIndex-16)/2][(captureIndex-16)%2]; b=static_cast<drakengard::PadToken>(static_cast<int>(drakengard::PadToken::LX_NEG)+i*2+(v>0));if(configManager && configManager->updateControls(settings,&error)) error.clear(); bindingCaptureCompleted=true; captureType=captureIndex=-1; axisCaptureArmed.fill(false); axisCaptureInitialized=false;break;}}
             }
             if (captureType != 1) { axisCaptureArmed.fill(false); axisCaptureInitialized=false; }
             if (!error.empty()) text(32, 490, error, 14);

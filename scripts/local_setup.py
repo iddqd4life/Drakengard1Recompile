@@ -85,6 +85,11 @@ def _source_digest(root):
         "native": _source_tree_digest(root / "native") if (root / "native").is_dir() else None,
         "profile": sha256(root / "config/profile.json"),
         "config_template": sha256(root / "config/Drakengard.ini"),
+        "bindings_templates": {
+            name: (sha256(root / "config" / name)
+                   if (root / "config" / name).is_file() else None)
+            for name in ("Bindings.default_keyboard.ini", "Bindings.default_gamepad.ini")
+        },
         "ps2recomp": _source_tree_digest(root / "tools/ps2recomp"),
         "raylib": _source_tree_digest(root / "deps/raylib"),
         "ffmpeg": (_source_tree_digest(root / "deps/ffmpeg")
@@ -144,7 +149,9 @@ def _launcher_runtime_entry(relative):
 
 def _copy_public(source, destination):
     source, destination = Path(source), Path(destination)
-    for base in ("scripts", "native", "config/profile.json", "config/Drakengard.ini", "README.md", "LICENSE"):
+    for base in ("scripts", "native", "config/profile.json", "config/Drakengard.ini",
+                 "config/Bindings.default_keyboard.ini", "config/Bindings.default_gamepad.ini",
+                 "README.md", "LICENSE"):
         item = source / base
         if not item.exists():
             continue
@@ -153,7 +160,9 @@ def _copy_public(source, destination):
             if entry.is_symlink() or not entry.is_file():
                 continue
             relative = entry.relative_to(source).as_posix()
-            if relative not in {"config/profile.json", "config/Drakengard.ini"} and not allowed_path(relative):
+            if relative not in {"config/profile.json", "config/Drakengard.ini",
+                                "config/Bindings.default_keyboard.ini",
+                                "config/Bindings.default_gamepad.ini"} and not allowed_path(relative):
                 continue
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
