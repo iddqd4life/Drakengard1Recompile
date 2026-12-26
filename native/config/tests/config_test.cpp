@@ -156,6 +156,18 @@ int main() {
     CHECK(c.firmware.bootElf=="boot.elf"&&c.controls.activeProfile().buttons[14]==drakengard::Binding{drakengard::ControlKey::Q});
     CHECK(c.volume==5&&c.lastVolume==22&&c.liveScale==1&&c.windowWidth==1111&&c.activeCard=="saves/custom.ps2");
     CHECK(std::filesystem::exists(temp/"config"/"controls.ini")&&std::filesystem::exists(temp/"volume.txt"));
+    CHECK(loadConfig(temp,&c,&raw));
+    CHECK(updateConfig(temp,raw,[](auto& v){
+        auto& gp=v.controls.profiles["default_gamepad"];
+        gp=drakengard::ControlSettings::defaultProfile("gamepad0");
+        gp.buttons[13]=drakengard::Binding{drakengard::PadToken::NORTH};
+        gp.buttons[14]=drakengard::Binding{drakengard::PadToken::EAST};
+        return true;
+    },&raw));
+    CHECK(loadConfig(temp,&c));
+    CHECK(c.controls.profiles.at("default_gamepad").device=="gamepad0");
+    CHECK(c.controls.profiles.at("default_gamepad").buttons[13]==drakengard::Binding{drakengard::PadToken::NORTH});
+    CHECK(c.controls.profiles.at("default_gamepad").buttons[14]==drakengard::Binding{drakengard::PadToken::EAST});
     {
         using namespace drakengard;
         const auto& catalog = actionCatalog();
@@ -301,6 +313,13 @@ int main() {
         error.clear();
         ActionBindings::parse(badProfile, "default_keyboard", "keyboard", &error);
         CHECK(!error.empty());
+        auto missingProfile = keyboardTemplate;
+        const auto profileLine = missingProfile.find("profile=default_keyboard\n");
+        CHECK(profileLine != std::string::npos);
+        missingProfile.erase(profileLine, std::string("profile=default_keyboard\n").size());
+        error.clear();
+        ActionBindings::parse(missingProfile, "default_keyboard", "keyboard", &error);
+        CHECK(!error.empty() && error.find("profile") != std::string::npos);
         auto badDevice = keyboardTemplate;
         badDevice.replace(badDevice.find("device=keyboard"), 15, "device=gamepad01");
         error.clear();
@@ -433,6 +452,22 @@ int main() {
         error.clear();
         CHECK(!saved.saveFile(linkedDir / "Bindings.x.ini", &error));
         CHECK(!error.empty());
+        const auto lockVictim = temp / "lock-victim";
+        { std::ofstream f(lockVictim); f << "lock-victim\n"; }
+        const auto lockBindings = bindingsDir / "Bindings.locktest.ini";
+        const auto lockLink = bindingsDir / "Bindings.locktest.ini.lock";
+        std::filesystem::create_symlink(lockVictim, lockLink);
+        error.clear();
+        CHECK(!saved.saveFile(lockBindings, &error));
+        CHECK(!error.empty() && error.find("symlink") != std::string::npos);
+        {
+            std::ifstream victimLock(lockVictim);
+            std::string victimLockText;
+            std::getline(victimLock, victimLockText);
+            CHECK(victimLockText == "lock-victim");
+        }
+        CHECK(std::filesystem::is_symlink(lockLink));
+        CHECK(!std::filesystem::exists(lockBindings));
 #endif
         CHECK(saved.saveFile(temp / "nested" / "Bindings.nested.ini", &error));
         CHECK(std::filesystem::is_regular_file(temp / "nested" / "Bindings.nested.ini"));

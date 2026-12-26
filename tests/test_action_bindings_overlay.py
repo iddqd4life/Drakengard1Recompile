@@ -15,6 +15,7 @@ class ActionBindingsOverlayTests(unittest.TestCase):
         self.assertIn('"[action-bindings] loaded profile="', main)
         self.assertIn('"[action-bindings] warning: "', main)
         self.assertIn("using legacy controls", main)
+        self.assertIn("missing bindings file", main)
         self.assertIn("effectiveControls(config, actionBindings)", main)
         self.assertIn("effectiveControls(cfg, actionBindings)", main)
         self.assertIn("configureDirectInput({cfg.mouse.sensitivity", main)

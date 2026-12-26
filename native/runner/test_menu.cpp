@@ -11,6 +11,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <atomic>
 #include <sstream>
@@ -197,7 +198,12 @@ void testMenuDrawOverlay() {
                 } else {
                     int index = gamepadIndex(next);
                     if (delta < 0 && index <= 0) next = "keyboard";
-                    else next = "gamepad" + std::to_string(std::max(0, index + delta));
+                    else {
+                        const auto stepped = std::clamp<long long>(
+                            static_cast<long long>(index) + delta, 0,
+                            std::numeric_limits<int>::max());
+                        next = "gamepad" + std::to_string(stepped);
+                    }
                 }
                 if (next != profile.device) {
                     const auto axes = profile.axes;

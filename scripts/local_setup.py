@@ -332,7 +332,7 @@ def _activate(staging, install, state_path):
             for item in old_config.iterdir():
                 if item.name in {"Drakengard.ini", "controls.ini", "launcher.ini"}:
                     continue
-                _merge_user_path(item, Path(staging) / "config" / item.name, install)
+                _merge_user_path(item, Path(staging) / "config" / item.name, install, overwrite=True)
         if old_ini_path.is_file() and not old_ini_path.is_symlink():
             new_ini.merge_sections(Ini.read(old_ini_path), exclude={"Config", "Firmware"})
         else:

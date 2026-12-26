@@ -247,8 +247,9 @@ ActionBindings ActionBindings::parse(std::string_view text, std::string_view exp
                       expectedProfile, constrainedFallback);
     if (ini.get("Bindings", "version") != "2")
         return failed("unsupported or missing bindings version", expectedProfile, constrainedFallback);
-    const auto profile = ini.get("Bindings", "profile", validControlProfileName(expectedProfile)
-        ? std::string(expectedProfile) : std::string("default_keyboard"));
+    if (!ini.has("Bindings", "profile"))
+        return failed("missing bindings profile field", expectedProfile, constrainedFallback);
+    const auto profile = ini.get("Bindings", "profile");
     if (!validControlProfileName(profile))
         return failed("invalid bindings profile name: " + profile, expectedProfile, constrainedFallback);
     if (!expectedProfile.empty() && profile != expectedProfile)

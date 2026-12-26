@@ -104,11 +104,11 @@ class IniDuplicateSectionTests(unittest.TestCase):
 
     def test_input_profile_device_accepts_keyboard_and_arbitrary_gamepad_tokens(self):
         ini = Ini(TEMPLATE)
-        for device in ("keyboard", "gamepad0", "gamepad12", "2"):
+        for device in ("keyboard", "gamepad0", "gamepad12", "gamepad2147483647", "2"):
             candidate = Ini(ini.text())
             candidate.set("Input.profile.default_keyboard", "device", device)
             candidate.validate()
-        for device in ("gamepad", "gamepad01", "gamepad-1", "gamepadx", "mouse"):
+        for device in ("gamepad", "gamepad01", "gamepad-1", "gamepadx", "gamepad2147483648", "mouse"):
             candidate = Ini(ini.text())
             candidate.set("Input.profile.default_keyboard", "device", device)
             with self.assertRaisesRegex(ValueError, "invalid Input.profile.default_keyboard/device"):

@@ -70,6 +70,17 @@ int main() {
     CHECK(sample.serialize() == ControlSettings::parse(sample.serialize()).serialize());
     CHECK(sample.serialize().starts_with("[Input]\nversion=1\nactive=default_keyboard\n"));
     CHECK(ControlSettings::parse("[Input]\nversion=1\nactive=default_keyboard\n[Input.profile.default_keyboard]\ndevice=keyboard\ncross=Q\n").activeProfile().buttons[14] == Binding{ControlKey::Q});
+    const auto reordered = ControlSettings::parse(
+        "[Input]\nversion=1\nactive=default_gamepad\n"
+        "[Input.profile.default_gamepad]\ncircle=EAST\ncross=NORTH\ndevice=gamepad0\n");
+    CHECK(reordered.profiles.at("default_gamepad").device == "gamepad0");
+    CHECK(reordered.profiles.at("default_gamepad").buttons[13] == Binding{PadToken::EAST});
+    CHECK(reordered.profiles.at("default_gamepad").buttons[14] == Binding{PadToken::NORTH});
+    const auto fallbackActive = ControlSettings::parse(
+        "[Input]\nversion=1\nactive=missing\n"
+        "[Input.profile.default_gamepad]\ndevice=gamepad0\n"
+        "[Input.profile.default_keyboard]\ndevice=keyboard\n");
+    CHECK(fallbackActive.active == "default_keyboard");
     // Legacy numeric device and key/pad fields remain readable during migration.
     const auto legacy = ControlSettings::parse("[controls]\nversion=1\nactive=default\n[profile.default]\ndevice=0\ncross.key=Q\ncross.pad=SOUTH\n");
     CHECK(legacy.activeProfile().device == "gamepad0");

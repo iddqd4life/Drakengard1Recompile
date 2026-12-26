@@ -177,6 +177,46 @@ ControlSettings ControlSettings::defaults() {
 ControlSettings ControlSettings::parse(std::string_view text) {
     auto result = defaults();
     std::map<std::string, ControlProfile> parsed;
+    std::map<std::string, std::string> profileDevices;
+    {
+        // The device can appear after any binding in sorted INI files; resolve it first.
+        std::istringstream pre{std::string(text)};
+        std::string preSection;
+        std::string raw;
+        while (std::getline(pre, raw)) {
+            auto item = trim(raw);
+            if (item.empty() || item[0] == ';' || item[0] == '#') continue;
+            if (item.front() == '[') {
+                preSection.clear();
+                if (item.size() < 3 || item.back() != ']') continue;
+                const auto inner = std::string_view(item).substr(1, item.size() - 2);
+                if (inner.find_first_of("[]") != std::string_view::npos) continue;
+                preSection = trim(inner);
+                const auto prefix = preSection.starts_with("Input.profile.") ? 14
+                    : preSection.starts_with("profile.") ? 8 : std::string::npos;
+                if (prefix != std::string::npos) {
+                    const auto name = preSection.substr(prefix);
+                    if (safeProfileName(name)) profileDevices.try_emplace(name, "keyboard");
+                }
+                continue;
+            }
+            const auto equals = item.find('=');
+            if (equals == std::string::npos) continue;
+            const auto key = trim(std::string_view(item).substr(0, equals));
+            if (key != "device") continue;
+            const auto prefix = preSection.starts_with("Input.profile.") ? 14
+                : preSection.starts_with("profile.") ? 8 : std::string::npos;
+            if (prefix == std::string::npos) continue;
+            const auto name = preSection.substr(prefix);
+            const auto it = profileDevices.find(name);
+            if (it == profileDevices.end()) continue;
+            const auto value = trim(std::string_view(item).substr(equals + 1));
+            std::string next(value);
+            if (value.size() == 1 && value[0] >= '0' && value[0] <= '3')
+                next = "gamepad" + std::string(value);
+            if (validInputDevice(next)) it->second = next;
+        }
+    }
     std::string active = "default";
     int version = 1;
     std::string section;
@@ -194,8 +234,10 @@ ControlSettings ControlSettings::parse(std::string_view text) {
             const auto profilePrefix = section.starts_with("Input.profile.") ? 14 : section.starts_with("profile.") ? 8 : std::string::npos;
             if (profilePrefix != std::string::npos) {
                 const auto name = section.substr(profilePrefix);
-                if (safeProfileName(name) && !parsed.contains(name))
-                    parsed.emplace(name, defaultProfile("keyboard"));
+                if (safeProfileName(name) && !parsed.contains(name)) {
+                    const auto device = profileDevices.find(name);
+                    parsed.emplace(name, defaultProfile(device != profileDevices.end() ? device->second : "keyboard"));
+                }
             }
             continue;
         }
@@ -216,17 +258,7 @@ ControlSettings ControlSettings::parse(std::string_view text) {
         const auto p = parsed.find(name);
         if (p == parsed.end()) continue;
         auto& profile = p->second;
-        if (key == "device") {
-            std::string next(value);
-            if (value.size() == 1 && value[0] >= '0' && value[0] <= '3')
-                next = "gamepad" + std::string(value);
-            if (validInputDevice(next) && next != profile.device) {
-                const auto axes = profile.axes;
-                profile = defaultProfile(next);
-                profile.axes = axes;
-            }
-            continue;
-        }
+        if (key == "device") continue;
         bool handled = false;
         for (std::size_t i = 0; i < buttonNames.size() && !handled; ++i) {
             if (key == buttonNames[i]) {
@@ -287,7 +319,9 @@ ControlSettings ControlSettings::parse(std::string_view text) {
     if (parsed.empty()) return defaults();
     result.profiles = std::move(parsed);
     result.active = active;
-    if (!result.profiles.contains(result.active)) result.active = result.profiles.contains("default") ? "default" : result.profiles.begin()->first;
+    if (!result.profiles.contains(result.active))
+        result.active = result.profiles.contains("default_keyboard") ? "default_keyboard"
+            : result.profiles.contains("default") ? "default" : result.profiles.begin()->first;
     return result;
 }
 

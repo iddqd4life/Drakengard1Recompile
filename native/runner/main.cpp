@@ -202,13 +202,21 @@ void refreshActionBindings(ActionBindingRuntime& state, const std::filesystem::p
     if (path.empty()) return;
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(path, ec);
-    if (ec == std::errc::no_such_file_or_directory) return;
+    if (ec == std::errc::no_such_file_or_directory) {
+        std::cerr << "[action-bindings] warning: missing bindings file " << path
+                  << "; using legacy controls\n";
+        return;
+    }
     if (ec) {
         std::cerr << "[action-bindings] warning: cannot inspect " << path << ": " << ec.message()
                   << "; using legacy controls\n";
         return;
     }
-    if (!std::filesystem::exists(status)) return;
+    if (!std::filesystem::exists(status)) {
+        std::cerr << "[action-bindings] warning: missing bindings file " << path
+                  << "; using legacy controls\n";
+        return;
+    }
     if (std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status)) {
         std::cerr << "[action-bindings] warning: refusing non-regular bindings file " << path
                   << "; using legacy controls\n";

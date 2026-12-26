@@ -177,11 +177,11 @@ class Ini:
                         if not match:
                             continue
                         key, value = match.group(1).strip(), match.group(2).strip()
-                        if key == "device" and not (
-                                value == "keyboard"
-                                or re.fullmatch(r"gamepad(?:0|[1-9][0-9]*)", value)
-                                or re.fullmatch(r"[0-3]", value)):
-                            raise ValueError(f"invalid {section}/device")
+                        if key == "device":
+                            gamepad = re.fullmatch(r"gamepad(0|[1-9][0-9]*)", value)
+                            if not (value == "keyboard" or re.fullmatch(r"[0-3]", value)
+                                    or (gamepad and int(gamepad.group(1)) <= 2147483647)):
+                                raise ValueError(f"invalid {section}/device")
                         if key.endswith(".deadzone") or key.endswith(".sensitivity"):
                             try:
                                 number = float(value)
