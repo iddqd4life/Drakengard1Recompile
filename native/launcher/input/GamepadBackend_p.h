@@ -10,6 +10,7 @@ public:
     ~Backend() override;
     bool connected() const;
     QString statusText() const;
+    QString sourceLabel() const;
     void setEnabled(bool enabled);
     void refresh();
 private:

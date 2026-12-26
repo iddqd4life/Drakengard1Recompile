@@ -195,6 +195,7 @@ GamepadInput::Backend::Backend(GamepadInput* input) : QObject(input), impl_(new 
 GamepadInput::Backend::~Backend() { impl_->close(); delete impl_; }
 bool GamepadInput::Backend::connected() const { return impl_->fd >= 0; }
 QString GamepadInput::Backend::statusText() const { return impl_->status; }
+QString GamepadInput::Backend::sourceLabel() const { return QStringLiteral("Геймпад 1"); }
 void GamepadInput::Backend::setEnabled(bool v) { impl_->enabled = v; if (!v) impl_->mapper.reset(); }
 void GamepadInput::Backend::refresh() { impl_->scan(true); }
 }
