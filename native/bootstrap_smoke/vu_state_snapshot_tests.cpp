@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -52,11 +53,53 @@ void snapshot(std::ostream& out, const VU1State& s,
         out.write(reinterpret_cast<const char*>(packet.data()), packet.size());
     }
 }
+struct KickResult { uint64_t cycles; std::vector<std::vector<uint8_t>> packets; };
+KickResult runImageKick(uint64_t tag, bool split) {
+    constexpr uint32_t nop = 0x000002ffu, lowerNop = 0x8000033cu;
+    std::array<uint32_t, 14> program{
+        0x800016fcu, nop, // XGKICK VI2
+        lowerNop, nop, lowerNop, nop, lowerNop, nop, lowerNop, nop,
+        lowerNop, nop | 0x40000000u, lowerNop, nop
+    };
+    std::array<uint8_t, 16384> memory{};
+    std::memcpy(memory.data() + 1600, &tag, sizeof(tag));
+    const std::array<uint8_t, 16> payload{
+        0x10,0x21,0x32,0x43,0x54,0x65,0x76,0x87,
+        0x98,0xa9,0xba,0xcb,0xdc,0xed,0xfe,0x0f
+    };
+    std::memcpy(memory.data() + 1616, payload.data(), payload.size());
+    VU1Interpreter vu(VU1Interpreter::Unit::VU1);
+    GS gs;
+    vu.state().vi[2] = 100;
+    packets.clear();
+    vu.execute(reinterpret_cast<uint8_t*>(program.data()), sizeof(program), memory.data(),
+               memory.size(), gs, nullptr, 0, 0, 0, split ? 1 : 40);
+    if (split)
+        vu.resume(reinterpret_cast<uint8_t*>(program.data()), sizeof(program), memory.data(),
+                  memory.size(), gs, nullptr, 0, 0, 39);
+    return {vu.state().cycles, packets};
+}
 }
 int main(int argc, char** argv) {
     if (argc != 2) { std::cerr << "Provide snapshot output path\n"; return 1; }
     std::ofstream out(argv[1], std::ios::binary);
     if (!out) return 1;
+    const auto image = runImageKick(0x1800000000008001ull, false);
+    const auto image2 = runImageKick(0x1c00000000008001ull, false);
+    const auto image2Split = runImageKick(0x1c00000000008001ull, true);
+    const std::vector<uint8_t> expectedImage2{
+        0x01,0x80,0x00,0x00,0x00,0x00,0x00,0x1c,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x10,0x21,0x32,0x43,0x54,0x65,0x76,0x87,
+        0x98,0xa9,0xba,0xcb,0xdc,0xed,0xfe,0x0f
+    };
+    require(image.packets.size() == 1, "FLG=2 reference XGKICK did not submit one packet");
+    require(image2.packets.size() == 1, "IMAGE2 XGKICK did not submit one EOP packet");
+    require(image2.packets[0] == expectedImage2,
+            "IMAGE2 XGKICK packet bytes differ from the synthetic input");
+    require(image.cycles == image2.cycles && image2.cycles == image2Split.cycles &&
+            image2.packets == image2Split.packets,
+            "IMAGE2 XGKICK timing changed or split transfer diverged from whole transfer");
     constexpr uint32_t nop = 0x000002ffu, lowerNop = 0x8000033cu;
     // Integer dependencies, masked vector writes, stores, and a one-tag PATH1 kick.
     const std::array<uint32_t, 26> program{

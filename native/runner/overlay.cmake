@@ -1,4 +1,7 @@
 # Inject original host glue and locally generated guest code without changing upstream.
+option(DRAKENGARD_ENABLE_EE_TRACE_PROBES
+    "Inject opt-in EE actor and body trace probes (requires the verified local PAL inputs)" OFF)
+
 function(drakengard_configure_runner)
     if(NOT TARGET ps2EntryRunner OR NOT TARGET ps2_runtime)
         message(FATAL_ERROR "Enable pinned PS2Recomp runtime targets first")
@@ -31,15 +34,21 @@ function(drakengard_configure_runner)
     include("${REPO_ROOT}/native/runner/cmake/vu0_registers.cmake")
     file(GLOB guest_sources CONFIGURE_DEPENDS "${GENERATED_DIR}/*.cpp")
     drakengard_prepare_vu0_registers(guest_sources "${GENERATED_DIR}" "${CMAKE_BINARY_DIR}/guest_vu0")
-    include("${REPO_ROOT}/native/runner/cmake/player_probe.cmake")
+    if(DRAKENGARD_ENABLE_EE_TRACE_PROBES)
+        include("${REPO_ROOT}/native/runner/cmake/player_probe.cmake")
+        drakengard_prepare_player_probe(guest_sources)
+    endif()
     include("${REPO_ROOT}/native/runner/cmake/test_menu.cmake")
     drakengard_prepare_test_menu(guest_sources "${REPO_ROOT}")
     include("${REPO_ROOT}/native/runner/cmake/direct_input.cmake")
     drakengard_prepare_direct_input(guest_sources)
     include("${REPO_ROOT}/native/runner/cmake/mouse_camera.cmake")
     drakengard_prepare_mouse_camera(guest_sources)
-    # Optional trace probes require the upstream Ghidra boundaries.
-    include("${REPO_ROOT}/native/runner/cmake/body_probe.cmake")
+    if(DRAKENGARD_ENABLE_EE_TRACE_PROBES)
+        # Optional trace probes require the upstream Ghidra boundaries.
+        include("${REPO_ROOT}/native/runner/cmake/body_probe.cmake")
+        drakengard_prepare_body_probe(guest_sources)
+    endif()
 
     drakengard_correct_signed_branches(guest_sources "${CMAKE_BINARY_DIR}/guest_branches")
     if(MSVC)
