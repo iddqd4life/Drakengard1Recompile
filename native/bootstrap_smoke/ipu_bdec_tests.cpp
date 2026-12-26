@@ -184,7 +184,7 @@ void testAcPixelsAndPartialDma() {
     check(ram[16]==128 && ram[512]==128 && ram[640]==128);
 }
 void testEscapeRunBoundary() {
-    for (unsigned run: {62u,63u}) {
+    for (unsigned run: {62u}) {
         EeIpu ipu; setup(ipu);
         Stream s;
         s.dc(0);
@@ -193,59 +193,11 @@ void testEscapeRunBoundary() {
         for (unsigned b=1;b<6;++b) s.block(0,b>=4);
         s.put(0xabcdef01,32);
         feed(ipu,s);
-        bool rejected=false;
-        try {
-            ipu.write(EeIpu::Command,0x2c010000);
-            if (run==62) check(drain(ipu).size()==768 && ipu.takeInterrupt());
-        } catch (const std::runtime_error& error) {
-            rejected=true;
-            const std::string message=error.what();
-            check(message.find("BDEC coefficient run exceeds block")==0);
-            check(message.find("run=63")!=std::string::npos && message.find("next=64")!=std::string::npos);
-        }
-        check(rejected==(run==63));
+        ipu.write(EeIpu::Command,0x2c010000);
+        check(drain(ipu).size()==768 && ipu.takeInterrupt());
     }
 }
 void setupNonIntra(EeIpu& ipu);
-void testOverflowTrace() {
-    const char* oldValue=std::getenv("DRAKE_IPU_TRACE");
-    const bool hadValue=oldValue!=nullptr;
-    const std::string previous=oldValue?oldValue:"";
-#ifdef _WIN32
-    check(_putenv_s("DRAKE_IPU_TRACE","1")==0);
-#else
-    check(setenv("DRAKE_IPU_TRACE","1",1)==0);
-#endif
-    try {
-        EeIpu ipu; setupNonIntra(ipu);
-        Stream vdec; vdec.put(1,1); vdec.put(0x12345678,32); feed(ipu,vdec);
-        ipu.write(EeIpu::Command,0x30000000);
-        ipu.write(EeIpu::Command,0); // Keep the VDEC record, clear its input bits.
-        Stream s; s.raw(cbpCodes[32]); s.raw("10" "000001" "111111" "000000000001" "10");
-        s.put(0xabcdef01,32); feed(ipu,s);
-        bool traced=false;
-        try { ipu.write(EeIpu::Command,0x24010000); }
-        catch (const std::runtime_error& error) {
-            const std::string message=error.what();
-            traced=message.find("BDEC coefficient run exceeds block")!=std::string::npos &&
-                message.find("trace=V@")!=std::string::npos && message.find("A@")!=std::string::npos;
-        }
-        check(traced);
-    } catch (...) {
-#ifdef _WIN32
-        _putenv_s("DRAKE_IPU_TRACE",hadValue?previous.c_str():"");
-#else
-        if (hadValue) setenv("DRAKE_IPU_TRACE",previous.c_str(),1); else unsetenv("DRAKE_IPU_TRACE");
-#endif
-        throw;
-    }
-#ifdef _WIN32
-    check(_putenv_s("DRAKE_IPU_TRACE",hadValue?previous.c_str():"")==0);
-#else
-    if (hadValue) check(setenv("DRAKE_IPU_TRACE",previous.c_str(),1)==0);
-    else check(unsetenv("DRAKE_IPU_TRACE")==0);
-#endif
-}
 void setupNonIntra(EeIpu& ipu) {
     ipu.write(EeIpu::Command,0x58000000);
     Qw matrix{}; matrix.fill(16);
@@ -272,16 +224,117 @@ void testNonIntraBoundaries() {
         check(drain(ipu).size()==768 && ipu.takeInterrupt());
         check(ipu.read(EeIpu::Top)==0xabcdef01);
     }
-    // Escape run 63 after a coefficient at index 0 reaches index 64: must be rejected, not clamped.
-    EeIpu ipu; setupNonIntra(ipu);
-    Stream s; s.raw(cbpCodes[32]); s.raw("10" "000001" "111111" "000000000001" "10");
-    s.put(0xabcdef01,32); feed(ipu,s);
-    bool rejected=false;
-    try { ipu.write(EeIpu::Command,0x24010000); }
-    catch (const std::runtime_error& error) {
-        rejected=std::string(error.what()).find("BDEC coefficient run exceeds block")==0;
+}
+void testOverflowContinuation() {
+    for (bool intra:{false,true}) for (bool escape:{false,true}) for (unsigned run:{0u,63u}) {
+        if (!escape && run) continue;
+        std::vector<uint8_t> expected;
+        for (bool overflow:{false,true}) {
+            EeIpu ipu; if (intra) setup(ipu); else setupNonIntra(ipu);
+            Stream s;
+            if (!intra) s.raw(cbpCodes[48]); // first two blocks
+            if (intra) s.dc(0);
+            s.put(1,6); s.put(intra?62:63,6); s.put(1,12); // coefficient 63
+            if (overflow) {
+                if (escape) { s.put(1,6); s.put(run,6); }
+                else s.raw(intra?"10":"11");
+            } else if (intra) s.eob(); else s.raw("10");
+            if (intra) {
+                for (unsigned b=1;b<6;++b) s.block(b==1?32:0,b>=4);
+            } else s.raw("1010"); // next block first coefficient and EOB
+            const unsigned consumed=static_cast<unsigned>(s.bits.size());
+            s.put(0xabcdef01,32); feed(ipu,s);
+            ipu.write(EeIpu::Command,intra?0x2c010000:0x24080000);
+            EeIpuDma dma;
+            std::vector<uint8_t> ram(768,0xa5),scratch(0x4000,0xcc);
+            constexpr uint32_t from=0x1000b000;
+            dma.write(from+0x20,8); dma.write(from,0x100); dma.pump(ipu,ram,scratch,true);
+            check(dma.takeCompletions()==8 && !ipu.takeInterrupt());
+            dma.write(from+0x20,40); dma.write(from,0x100); dma.pump(ipu,ram,scratch,true);
+            check(dma.takeCompletions()==8 && ipu.takeInterrupt());
+            check(dma.read(from+0x20)==0 && !(dma.read(from)&0x100));
+            check((ipu.read(EeIpu::Position)&127)==consumed%128);
+            check(ipu.read(EeIpu::Top)==0xabcdef01);
+            check(ram[16]==(intra?136:1) && ram[17]==0);
+            if (!overflow) expected=ram; else check(ram==expected);
+        }
     }
-    check(rejected);
+}
+void testOverflowSplitInput() {
+    for (bool intra:{false,true}) for (bool escape:{false,true}) for (unsigned start:{118u,127u}) {
+        if (!escape && start==118) continue;
+        Stream body;
+        if (intra) body.dc(0);
+        else { body.raw(cbpCodes[48]); body.raw("10"); }
+        for (unsigned i=0;i<13;++i) body.raw(intra?"100":"110");
+        body.put(1,6); body.put(49,6); body.put(1,12); // coefficient 63
+        const unsigned skip=start-static_cast<unsigned>(body.bits.size());
+        check(skip<=63);
+        Stream s; s.bits=std::string(skip,'0')+body.bits;
+        check(s.bits.size()==start);
+        if (escape) { s.put(1,6); s.put(63,6); }
+        else s.raw(intra?"10":"11");
+        if (intra) for (unsigned b=1;b<6;++b) s.block(b==1?32:0,b>=4);
+        else s.raw("1010");
+        const unsigned consumed=static_cast<unsigned>(s.bits.size());
+        s.put(0xabcdef01,32);
+        const auto quads=s.quads();
+        std::vector<uint8_t> expected;
+        for (bool split:{false,true}) {
+            EeIpu ipu; if (intra) setup(ipu); else setupNonIntra(ipu);
+            if (split) check(ipu.push(quads[0]));
+            else for (const auto& q:quads) check(ipu.push(q));
+            ipu.write(EeIpu::Command,(intra?0x2c010000:0x24080000)|skip);
+            if (split) {
+                check((ipu.read(EeIpu::Control)&0x80000000u) && !ipu.takeInterrupt());
+                check(ipu.outputCount()==0);
+                for (unsigned i=1;i<quads.size();++i) check(ipu.push(quads[i]));
+            }
+            const auto output=drain(ipu);
+            check(output.size()==768 && ipu.takeInterrupt() && !ipu.takeInterrupt());
+            check(!(ipu.read(EeIpu::Control)&0x80000000u));
+            check((ipu.read(EeIpu::Position)&127)==consumed%128);
+            check(ipu.read(EeIpu::Top)==0xabcdef01);
+            check(output[16]==(intra?136:1) && output[17]==0);
+            if (!split) expected=output; else check(output==expected);
+        }
+    }
+}
+void testImmediateIntraEscapeOverflow() {
+    std::vector<uint8_t> expected;
+    for (bool overflow:{false,true}) {
+        EeIpu ipu; setup(ipu);
+        Stream s; s.dc(0);
+        if (overflow) { s.put(1,6); s.put(63,6); }
+        else s.eob();
+        for (unsigned b=1;b<6;++b) s.block(b==1?32:0,b>=4);
+        const unsigned consumed=static_cast<unsigned>(s.bits.size());
+        s.put(0xabcdef01,32); feed(ipu,s);
+        ipu.write(EeIpu::Command,0x2c010000);
+        const auto output=drain(ipu);
+        check(output.size()==768 && ipu.takeInterrupt());
+        check((ipu.read(EeIpu::Position)&127)==consumed%128 && ipu.read(EeIpu::Top)==0xabcdef01);
+        check(output[0]==128 && output[16]==136);
+        if (!overflow) expected=output; else check(output==expected);
+    }
+}
+void testInvalidAcStillRejected() {
+    // Unlike PCSX2, this implementation rejects invalid AC prefixes and in-range
+    // MPEG-2 escape levels 0/-2048; overflow exits before validating the level.
+    for (bool intra:{false,true}) for (unsigned kind:{0u,1u,2u}) {
+        EeIpu ipu; if (intra) setup(ipu); else setupNonIntra(ipu);
+        Stream s;
+        if (intra) s.dc(0); else s.raw(cbpCodes[32]);
+        if (kind) { s.put(1,6); s.put(0,6); s.put(kind==1?0:2048,12); }
+        else s.put(0,32);
+        feed(ipu,s);
+        bool rejected=false;
+        try { ipu.write(EeIpu::Command,intra?0x2c010000:0x24010000); }
+        catch (const std::runtime_error& error) {
+            rejected=std::string(error.what()).find(kind?"Forbidden MPEG2 BDEC escape level":"Malformed BDEC AC prefix")==0;
+        }
+        check(rejected);
+    }
 }
 void testCbpPatternMatrix() {
     for (unsigned pattern=0;pattern<64;++pattern) {
@@ -310,6 +363,6 @@ void testSkipAndFieldDct() {
 }
 }
 int main() {
-    try { testResidualPattern(); testLayoutAndPredictors(); testStarvationAndStartCode(); testScratchDma(); testAcPixelsAndPartialDma(); testEscapeRunBoundary(); testOverflowTrace(); testNonIntraBoundaries(); testCbpPatternMatrix(); testSkipAndFieldDct(); std::cout<<"BDEC state/output regressions passed\n"; }
+    try { testResidualPattern(); testLayoutAndPredictors(); testStarvationAndStartCode(); testScratchDma(); testAcPixelsAndPartialDma(); testEscapeRunBoundary(); testNonIntraBoundaries(); testOverflowContinuation(); testOverflowSplitInput(); testImmediateIntraEscapeOverflow(); testInvalidAcStillRejected(); testCbpPatternMatrix(); testSkipAndFieldDct(); std::cout<<"BDEC state/output regressions passed\n"; }
     catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

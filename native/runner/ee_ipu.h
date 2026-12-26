@@ -133,10 +133,13 @@ class EeIpu {
             if (blockStage==BlockStage::Ac) {
                 if (!peekWord(bits)) return;
                 const auto ac=intra ? decodeIpuIntraAc(bits) : ipuResidualCode(bits,coefficientIndex==64);
+                // Unlike PCSX2, invalid AC prefixes and in-range escape levels 0/-2048 are rejected.
                 if (!ac.length) throw std::runtime_error("Malformed BDEC AC prefix");
                 traceEvent('A',bits,ac.run,(ac.length<<16)|(ac.level&0xffffu));
-                if (ac.end) {
-                    advance(ac.length);
+                const unsigned run=ac.escape?(bits>>20)&63:ac.run;
+                const unsigned next=coefficientIndex==64?run:coefficientIndex+run+1;
+                if (ac.end || next>=64) {
+                    advance(ac.length+(ac.escape?6:0));
                     std::array<int16_t,64> pixels{};
                     if(intra) {
                         auto lumaPixels=ipuInverseDct(coefficients);
@@ -153,24 +156,14 @@ class EeIpu {
                     if (++blockNumber<6) { blockStage=BlockStage::Dc; continue; }
                     if(intra) codedPattern=63; blockStage=BlockStage::Output; continue;
                 }
-                unsigned run=ac.run, consumed=ac.length+1;
+                unsigned consumed=ac.length+1;
                 int level=static_cast<int>(ac.level);
                 if (ac.escape) {
                     // Prefix6 + run6 + signed level12 are one atomic read.
-                    run=(bits>>20)&63; const unsigned raw=(bits>>8)&4095;
+                    const unsigned raw=(bits>>8)&4095;
                     level=raw&2048?int(raw)-4096:int(raw); consumed=24;
                     if (!level || level==-2048) throw std::runtime_error("Forbidden MPEG2 BDEC escape level");
                 } else if ((bits>>(31-ac.length))&1) level=-level;
-                const unsigned next=coefficientIndex==64?run:coefficientIndex+run+1;
-                if (next>=64)
-                    throw std::runtime_error("BDEC coefficient run exceeds block: command="+std::to_string(command)+
-                        " configuration="+std::to_string(configuration)+" bitPosition="+std::to_string(bitPosition)+
-                        " fifoCount="+std::to_string(fifoCount)+" buffered="+std::to_string(buffered)+
-                        " block="+std::to_string(blockNumber)+" codedPattern="+std::to_string(codedPattern)+
-                        " coefficientIndex="+std::to_string(coefficientIndex)+" acLength="+std::to_string(ac.length)+
-                        " escape="+std::to_string(ac.escape)+" run="+std::to_string(run)+
-                        " next="+std::to_string(next)+" intra="+std::to_string(intra)+" bits="+std::to_string(bits)+
-                        (traceEnabled?traceText():std::string{}));
                 const unsigned scale=ipuQuantizerScale((command>>16)&31,(configuration&0x00400000u)!=0);
                 const int product=level*int(scale)*int(matrices[0][next]);
                 // Normal VLC sign is applied after magnitude truncation. Escape
