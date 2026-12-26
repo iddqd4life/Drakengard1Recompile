@@ -312,6 +312,7 @@ function(drakengard_gpu_raster variable)
     endforeach()
     drakengard_replace_pinned(src "    if (const auto* sink = drakengard::GsTextureSnapshotScope::active)"
         [=[    if (drakengard::useGpuRaster()) {
+        if (callerHooks) drakengard::caimVifTrace.draw(batch);
         const auto& state = batch.state;
         const auto& tex = state.context.tex0;
         const uint32_t* palette = nullptr;
@@ -532,8 +533,13 @@ function(drakengard_gpu_raster variable)
     string(FIND "${submitImmediateBody}" "drakengard::gsFrameReplayCapture.draw(" drawCapturePos)
     string(FIND "${submitImmediateBody}" "if (drakengard::useGpuRaster()) {" gpuRasterPos)
     string(FIND "${submitImmediateBody}" "if (const auto* sink = drakengard::GsTextureSnapshotScope::active)" textureSinkPos)
+    string(FIND "${submitImmediateBody}" "if (callerHooks) drakengard::caimVifTrace.draw(batch);" caimGpuPos)
+    string(FIND "${submitImmediateBody}" "drakengard::gpuBridge.submit(this, batch" gpuSubmitPos)
     if(NOT (drawCapturePos GREATER_EQUAL 0 AND gpuRasterPos GREATER_EQUAL 0 AND textureSinkPos GREATER_EQUAL 0 AND drawCapturePos LESS gpuRasterPos AND gpuRasterPos LESS textureSinkPos))
         message(FATAL_ERROR "GS draw capture must run before the GPU raster early return")
+    endif()
+    if(NOT (caimGpuPos GREATER gpuRasterPos AND caimGpuPos LESS gpuSubmitPos AND gpuSubmitPos LESS textureSinkPos))
+        message(FATAL_ERROR "Caim draw trace must run on the caller before GPU submission")
     endif()
     set("${variable}" "${src}" PARENT_SCOPE)
 endfunction()

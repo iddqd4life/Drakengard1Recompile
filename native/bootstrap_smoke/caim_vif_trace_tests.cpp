@@ -246,6 +246,59 @@ int main() {
             gifPrevious=stale.enterGif(packetBytes.data(),packetBytes.size());
             check(!stale.draw(batch));stale.leaveGif(gifPrevious);
         }
+        {
+            const auto consumerOutput=(directory/"consumer.jsonl").string();
+            drakengard::CaimVifTrace consumer;
+            std::array<uint8_t,64> packetBytes{},copiedBytes{},wrongBytes{};
+            for(unsigned i=0;i<40;++i) {
+                auto previous=consumer.enterGif(wrongBytes.data(),wrongBytes.size());
+                consumer.leaveGif(previous);
+            }
+            consumer.boundary(true,0,0,consumerOutput.c_str());
+            check(consumer.begin(0x10008000,0x665bc0,0x145,tagBytes));
+            consumer.queue(true,stream.data(),stream.size());
+            check(consumer.enter(stream.data(),stream.size(),0));consumer.leave(true);
+            consumer.micro(false,0,code.data(),vu.data(),8);consumer.micro(true,0,code.data(),vu.data(),0);
+            std::array<uint8_t,128> range{};range.fill(0x61);
+            consumer.output(0x5000,range.data(),range.size(),0);
+            consumer.outputSource(0x1000a000,0x5000,range.size(),range.data(),0);
+            consumer.queueOutput(0x1000a000,packetBytes.data(),packetBytes.size());
+            for(unsigned i=0;i<7;++i) {
+                auto previous=consumer.enterGif(wrongBytes.data(),wrongBytes.size());
+                consumer.leaveGif(previous);
+            }
+            consumer.relayGif(3,packetBytes.data(),packetBytes.size(),copiedBytes.data());
+            auto oldScope=consumer.enterGif(copiedBytes.data(),copiedBytes.size());
+            check(consumer.draw(batch));
+            auto extra=consumer.enterGif(wrongBytes.data(),wrongBytes.size());
+            consumer.leaveGif(extra);
+
+            consumer.boundary(true,0,1,consumerOutput.c_str());
+            check(consumer.begin(0x10008000,0x665bc0,0x145,tagBytes));
+            consumer.queue(true,stream.data(),stream.size());
+            check(consumer.enter(stream.data(),stream.size(),0));consumer.leave(true);
+            consumer.micro(false,0,code.data(),vu.data(),8);consumer.micro(true,0,code.data(),vu.data(),0);
+            consumer.output(0x6000,range.data(),range.size(),0);
+            consumer.outputSource(0x1000a000,0x6000,range.size(),range.data(),0);
+            consumer.queueOutput(0x1000a000,packetBytes.data(),packetBytes.size());
+            auto current=consumer.enterGif(packetBytes.data(),packetBytes.size());
+            check(consumer.draw(batch));consumer.leaveGif(current);
+            consumer.leaveGif(oldScope);
+
+            std::ifstream traceFile(consumerOutput);std::string traceText((std::istreambuf_iterator<char>(traceFile)),{});
+            const auto count=[&](const std::string& value) {
+                std::size_t found=0,at=0;
+                while((at=traceText.find(value,at))!=std::string::npos) { ++found;at+=value.size(); }
+                return found;
+            };
+            check(count("\"event\":\"gif_consumer_entry\",\"generation\":1,\"phase\":0,\"resource\":6053472,\"mesh\":7950928,\"channel\":268468224,\"target\":1")==8);
+            check(count("\"event\":\"gif_consumer_exit\",\"generation\":1,\"phase\":0,\"resource\":6053472,\"mesh\":7950928,\"channel\":268468224,\"target\":1")==8);
+            check(count("\"event\":\"gif_consumer_entry\",\"generation\":2,\"phase\":1,\"resource\":6053472,\"mesh\":7950928,\"channel\":268468224,\"target\":2")==1);
+            check(count("\"event\":\"gif_consumer_exit\",\"generation\":2,\"phase\":1,\"resource\":6053472,\"mesh\":7950928,\"channel\":268468224,\"target\":2")==1);
+            check(traceText.find("\"target\":1,\"path\":3,\"bytes\":64,\"matched\":true,\"path3_copy_status\":\"copied\",\"path3_masked_copy_status\":\"unavailable_at_hook\",\"output_generation\":1,\"output_phase\":0")!=std::string::npos);
+            check(traceText.find("\"event\":\"gif_consumer_exit\",\"generation\":1,\"phase\":0,\"resource\":6053472,\"mesh\":7950928,\"channel\":268468224,\"target\":1,\"path\":3,\"bytes\":64,\"matched\":true,\"path3_copy_status\":\"copied\"")!=std::string::npos);
+            check(traceText.find("\"target\":2,\"path\":3,\"bytes\":64,\"matched\":true,\"path3_copy_status\":\"not_observed\",\"path3_masked_copy_status\":\"unavailable_at_hook\",\"output_generation\":2,\"output_phase\":1")!=std::string::npos);
+        }
         std::filesystem::remove_all(directory);
         std::cout<<"Caim producer/queue/channel identity, fade reservation and read-only bounds passed\n";
     } catch(const std::exception& error) {

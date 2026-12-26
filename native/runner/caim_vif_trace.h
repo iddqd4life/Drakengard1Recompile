@@ -29,6 +29,9 @@ class CaimVifTrace {
     const uint8_t* vifQueued{};
     uint32_t gifBytes{}, vifBytes{}, vifMatchOffset{}, vifMatchBytes{}, vifTargetOffset{};
     unsigned gifDraws{}, queuedGifPath=3, outputUnpacks{}, vu1Runs{}, kickRecords{};
+    bool gifPath3Copied{};
+    unsigned gifTargetId{}, gifConsumerPairs{};
+    bool gifTargetQueued{};
     const char* gifProvenance="packet_contains_caim_spr_output";
     const char* path{};
     static uint32_t word(const uint8_t* p) { uint32_t v;std::memcpy(&v,p,4);return v; }
@@ -45,6 +48,24 @@ class CaimVifTrace {
         for(unsigned i=0;i<count;++i) { if(i)out<<',';out<<unsigned(data[i]); }out<<']';
     }
 public:
+    struct GifConsumerToken {
+        bool previous{}, eligible{}, matched{}, path3Copied{};
+        unsigned path{}, target{}, generation{}, phase{}, channel{};
+        uint32_t bytes{}, outputGeneration{}, outputPhase{};
+    };
+    void recordGifConsumer(const char* event,const GifConsumerToken& token) {
+        if(!token.eligible)return;
+        std::ofstream out(path,std::ios::app);
+        out<<"{\"event\":\""<<event<<"\",\"generation\":"<<token.generation<<",\"phase\":"<<token.phase
+           <<",\"resource\":"<<0x5c5e60u<<",\"mesh\":"<<0x795250u<<",\"channel\":"<<token.channel
+           <<",\"target\":"<<token.target<<",\"path\":"<<token.path<<",\"bytes\":"<<token.bytes
+           <<",\"matched\":"<<(token.matched?"true":"false")
+           <<",\"path3_copy_status\":\""<<(token.path==3?(token.path3Copied?"copied":"not_observed"):"not_applicable")<<"\""
+           <<",\"path3_masked_copy_status\":\""<<(token.path==3?"unavailable_at_hook":"not_applicable")<<"\""
+           <<",\"output_generation\":"<<token.outputGeneration<<",\"output_phase\":"<<token.outputPhase<<"}\n";
+        out.flush();
+        if(!out)throw std::runtime_error("Cannot write Caim GIF consumer observation");
+    }
     void boundary(bool before,unsigned part,unsigned fadePhase,const char* output) {
         path=output;
         if(!output || !*output)return;
@@ -210,7 +231,8 @@ public:
         }
         if(ch!=0x1000a000u || !gifMatch || gifRecords[exportedPhase])return;
         ++gifRecords[exportedPhase];gifQueued=data;gifBytes=count;gifDraws=0;gifMatch=false;
-        queuedGifPath=3;gifProvenance="packet_contains_caim_spr_output";
+        queuedGifPath=3;gifPath3Copied=false;gifProvenance="packet_contains_caim_spr_output";
+        gifTargetQueued=true;++gifTargetId;gifConsumerPairs=0;
         record("gif_queue",[&](auto& out) {
             out<<",\"output_generation\":"<<exportedGeneration<<",\"output_phase\":"<<exportedPhase
                <<",\"bytes\":"<<count<<",\"captured_bytes\":"<<(count<65536?count:65536);
@@ -218,7 +240,10 @@ public:
         });
     }
     void relayGif(unsigned gifPath,const uint8_t* from,uint32_t count,const uint8_t* to) {
-        if(gifPath==queuedGifPath && gifQueued && from==gifQueued && count==gifBytes)gifQueued=to;
+        if(gifPath==queuedGifPath && gifQueued && from==gifQueued && count==gifBytes) {
+            gifQueued=to;
+            if(gifPath==3)gifPath3Copied=true;
+        }
     }
     bool needsGifRelay(unsigned gifPath,const uint8_t* from,uint32_t count) const {
         return path && *path && gifPath==queuedGifPath && gifQueued==from && count==gifBytes;
@@ -246,6 +271,7 @@ public:
     void kick(uint32_t pc,uint32_t address,const uint8_t* data,uint32_t count) {
         if(!vu1Running || kickRecords>=4)return;
         ++kickRecords;gifQueued=data;gifBytes=count;gifDraws=0;queuedGifPath=1;
+        gifPath3Copied=false;gifTargetQueued=true;++gifTargetId;gifConsumerPairs=0;
         gifProvenance="vu1_run_after_caim_output_unpack";
         record("xgkick",[&](auto& out) {
             out<<",\"pc\":"<<pc<<",\"vu_address\":"<<address<<",\"bytes\":"<<count
@@ -253,12 +279,24 @@ public:
             bytes(out,"data",data,count<65536?count:65536);
         });
     }
-    bool enterGif(const uint8_t* data,uint32_t count) {
-        const bool previous=gifActive;
+    GifConsumerToken enterGif(const uint8_t* data,uint32_t count) {
+        GifConsumerToken token;
+        token.previous=gifActive;
         gifActive=gifQueued && data==gifQueued && count==gifBytes;
-        return previous;
+        if(path && *path && gifTargetQueued && gifConsumerPairs<8) {
+            ++gifConsumerPairs;
+            token.eligible=true;token.matched=gifActive;token.path=queuedGifPath;token.target=gifTargetId;
+            token.generation=generation;token.phase=phase;token.channel=channel;token.bytes=count;
+            token.path3Copied=gifPath3Copied;token.outputGeneration=exportedGeneration;token.outputPhase=exportedPhase;
+            recordGifConsumer("gif_consumer_entry",token);
+        }
+        return token;
     }
-    void leaveGif(bool previous) { if(gifActive)gifQueued=nullptr;gifActive=previous; }
+    void leaveGif(const GifConsumerToken& token) {
+        recordGifConsumer("gif_consumer_exit",token);
+        if(gifActive) { gifQueued=nullptr;gifTargetQueued=false; }
+        gifActive=token.previous;
+    }
     template<class Batch> bool draw(const Batch& batch) {
         if(!gifActive || gifDraws++>=8)return false;
         record("gs_primitive",[&](auto& out) {
@@ -286,9 +324,9 @@ struct CaimVifConsumerScope {
     }
 };
 struct CaimGifConsumerScope {
-    bool previous;
-    CaimGifConsumerScope(const uint8_t* data,uint32_t count):previous(caimVifTrace.enterGif(data,count)){}
-    ~CaimGifConsumerScope() { caimVifTrace.leaveGif(previous); }
+    CaimVifTrace::GifConsumerToken token;
+    CaimGifConsumerScope(const uint8_t* data,uint32_t count):token(caimVifTrace.enterGif(data,count)){}
+    ~CaimGifConsumerScope() { caimVifTrace.leaveGif(token); }
 };
 struct CaimOutputVifScope {
     bool previous;
