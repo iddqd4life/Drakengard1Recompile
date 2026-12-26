@@ -18,6 +18,12 @@ def _find(candidates, fallback):
     return fallback
 
 
+def relative_to_root(path, root):
+    """Return a POSIX path relative to root, or an absolute path when outside it."""
+    path, root = Path(path).resolve(), Path(root).resolve()
+    return path.relative_to(root).as_posix() if path.is_relative_to(root) else path.as_posix()
+
+
 def build_root(root, windows=None):
     if windows is None:
         windows = target_is_windows()

@@ -8,7 +8,7 @@ import struct
 import subprocess
 from pathlib import Path as P
 
-from build_paths import executable_command, recompiler_executable
+from build_paths import executable_command, recompiler_executable, relative_to_root
 from intake import ROOT, inspect_elf
 from lift import validate_map
 from pal_entries import register_entries
@@ -24,7 +24,7 @@ def conf(img, mp, out, rows):
     cfg.write_text(
         "[general]\n"
         + "".join(
-            f'{k} = "{v.resolve().as_posix()}"\n'
+            f'{k} = "{relative_to_root(v, P.cwd())}"\n'
             for k, v in [
                 ("input", img),
                 ("ghidra_output", mp),
@@ -35,7 +35,8 @@ def conf(img, mp, out, rows):
     )
     with open("work/" + out + ".log", "w") as log:
         subprocess.run(
-            executable_command(recompiler_executable(ROOT)) + [str(cfg)],
+            executable_command(recompiler_executable(ROOT))
+            + [relative_to_root(cfg, P.cwd())],
             stdout=log,
             stderr=subprocess.STDOUT,
             check=True,

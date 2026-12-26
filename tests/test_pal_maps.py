@@ -1,11 +1,17 @@
 """Synthetic PAL map tests. No game files needed."""
 
+import contextlib
+import io
+import os
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import translate_pal
 from translate_pal import split
 from prepare_firmware import SIF_RANGES
 
@@ -26,6 +32,37 @@ class PalMapTests(unittest.TestCase):
             split(code, base, base + 16, 0, []),
             [(base, base + 8), (base + 8, base + 16)],
         )
+
+    def test_conf_writes_relative_recompiler_paths_and_config_argument(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "Рабочий стол/kit"
+            (root / "work/kernel-image-002").mkdir(parents=True)
+            old = Path.cwd()
+            os.chdir(root)
+            try:
+                with patch.object(translate_pal, "ROOT", root), \
+                        patch.object(translate_pal, "inspect_elf", return_value={"load_segments": []}), \
+                        patch.object(translate_pal, "validate_map", return_value=1), \
+                        patch.object(translate_pal.subprocess, "run") as run, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    translate_pal.conf(
+                        Path("work/kernel-image-002/kernel.elf"),
+                        Path("work/kernel-image-002/functions-005.csv"),
+                        "kernel-005",
+                        [(0, 4)],
+                    )
+            finally:
+                os.chdir(old)
+            cfg = root / "work/kernel-image-002/functions-005.toml"
+            text = cfg.read_text(encoding="utf-8")
+            self.assertIn('input = "work/kernel-image-002/kernel.elf"', text)
+            self.assertIn('ghidra_output = "work/kernel-image-002/functions-005.csv"', text)
+            self.assertIn('output = "generated/kernel-005"', text)
+            self.assertNotIn(str(root), text)
+            self.assertNotIn("Рабочий", text)
+            command = run.call_args.args[0]
+            self.assertEqual(command[-1], "work/kernel-image-002/functions-005.toml")
+            self.assertFalse(Path(command[-1]).is_absolute())
 
     def test_sif_ranges_are_disjoint_and_word_aligned(self):
         previous = 0
