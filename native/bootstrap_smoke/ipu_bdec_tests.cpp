@@ -2,6 +2,7 @@
 #include "ee_ipu_dma.h"
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <iostream>
 #include <source_location>
 #include <string>
@@ -14,11 +15,23 @@ using Qw=std::array<uint8_t,16>;
 void check(bool value,const std::source_location where=std::source_location::current()) {
     if (!value) throw std::runtime_error("BDEC regression line "+std::to_string(where.line()));
 }
+// H.262 Table B.9 coded_block_pattern codes, indexed by pattern value (bit 5 = block 0).
+constexpr const char* cbpCodes[64]{
+        "000000001", "01011", "01001", "001101", "1101", "0010111", "0010011", "00011111",
+        "1100", "0010110", "0010010", "00011110", "10011", "00011011", "00010111", "00010011",
+        "1011", "0010101", "0010001", "00011101", "10001", "00011001", "00010101", "00010001",
+        "001111", "00001111", "00001101", "000000011", "01111", "00001011", "00000111", "000000111",
+        "1010", "0010100", "0010000", "00011100", "001110", "00001110", "00001100", "000000010",
+        "10000", "00011000", "00010100", "00010000", "01110", "00001010", "00000110", "000000110",
+        "10010", "00011010", "00010110", "00010010", "01101", "00001001", "00000101", "000000101",
+        "01100", "00001000", "00000100", "000000100", "111", "01010", "01000", "001100"
+};
 struct Stream {
     std::string bits;
     void put(unsigned value,unsigned size) {
         for (unsigned i=size;i;--i) bits+=((value>>(i-1))&1)?'1':'0';
     }
+    void raw(const char* code) { bits+=code; }
     void dc(int difference,bool chroma=false) {
         unsigned size=0; for (unsigned magnitude=unsigned(std::abs(difference));magnitude;magnitude>>=1) ++size;
         constexpr unsigned codes[]{4,0,1,5,6,14,30,62,126,254,510,511};
@@ -193,6 +206,94 @@ void testEscapeRunBoundary() {
         check(rejected==(run==63));
     }
 }
+void setupNonIntra(EeIpu& ipu);
+void testOverflowTrace() {
+    const char* oldValue=std::getenv("DRAKE_IPU_TRACE");
+    const bool hadValue=oldValue!=nullptr;
+    const std::string previous=oldValue?oldValue:"";
+#ifdef _WIN32
+    check(_putenv_s("DRAKE_IPU_TRACE","1")==0);
+#else
+    check(setenv("DRAKE_IPU_TRACE","1",1)==0);
+#endif
+    try {
+        EeIpu ipu; setupNonIntra(ipu);
+        Stream vdec; vdec.put(1,1); vdec.put(0x12345678,32); feed(ipu,vdec);
+        ipu.write(EeIpu::Command,0x30000000);
+        ipu.write(EeIpu::Command,0); // Keep the VDEC record, clear its input bits.
+        Stream s; s.raw(cbpCodes[32]); s.raw("10" "000001" "111111" "000000000001" "10");
+        s.put(0xabcdef01,32); feed(ipu,s);
+        bool traced=false;
+        try { ipu.write(EeIpu::Command,0x24010000); }
+        catch (const std::runtime_error& error) {
+            const std::string message=error.what();
+            traced=message.find("BDEC coefficient run exceeds block")!=std::string::npos &&
+                message.find("trace=V@")!=std::string::npos && message.find("A@")!=std::string::npos;
+        }
+        check(traced);
+    } catch (...) {
+#ifdef _WIN32
+        _putenv_s("DRAKE_IPU_TRACE",hadValue?previous.c_str():"");
+#else
+        if (hadValue) setenv("DRAKE_IPU_TRACE",previous.c_str(),1); else unsetenv("DRAKE_IPU_TRACE");
+#endif
+        throw;
+    }
+#ifdef _WIN32
+    check(_putenv_s("DRAKE_IPU_TRACE",hadValue?previous.c_str():"")==0);
+#else
+    if (hadValue) check(setenv("DRAKE_IPU_TRACE",previous.c_str(),1)==0);
+    else check(unsetenv("DRAKE_IPU_TRACE")==0);
+#endif
+}
+void setupNonIntra(EeIpu& ipu) {
+    ipu.write(EeIpu::Command,0x58000000);
+    Qw matrix{}; matrix.fill(16);
+    for (unsigned i=0;i<4;i++) check(ipu.push(matrix));
+    check(ipu.takeInterrupt());
+    ipu.write(EeIpu::Control,0x01620000);
+}
+void testNonIntraBoundaries() {
+    // Each case is one complete block; every block of a cbp=63 macroblock uses it.
+    const char* cases[]{
+        "000001" "111111" "000000000001" "10",                    // escape run 63 at first => index 63, then EOB
+        "000001" "111110" "111111111111" "111" "10",              // escape run 62 (-1) => index 62, (0,+-1) at 63, EOB
+        "10" "00000000011111" "0" "10",                           // first (0,+1), (0,16) at 1, EOB
+        "1110",                                                   // first (0,-1), EOB
+        "10" "0111" "10",                                         // first (0,+1), (1,-1) at 2, EOB
+        "000001" "000000" "011111111111" "000001" "111110" "100000000001" "10", // escapes +2047 then -2047 at 63
+    };
+    for (const char* block:cases) {
+        EeIpu ipu; setupNonIntra(ipu);
+        Stream s; s.raw(cbpCodes[63]);
+        for (unsigned b=0;b<6;++b) s.raw(block);
+        s.put(0xabcdef01,32); feed(ipu,s);
+        ipu.write(EeIpu::Command,0x24010000);
+        check(drain(ipu).size()==768 && ipu.takeInterrupt());
+        check(ipu.read(EeIpu::Top)==0xabcdef01);
+    }
+    // Escape run 63 after a coefficient at index 0 reaches index 64: must be rejected, not clamped.
+    EeIpu ipu; setupNonIntra(ipu);
+    Stream s; s.raw(cbpCodes[32]); s.raw("10" "000001" "111111" "000000000001" "10");
+    s.put(0xabcdef01,32); feed(ipu,s);
+    bool rejected=false;
+    try { ipu.write(EeIpu::Command,0x24010000); }
+    catch (const std::runtime_error& error) {
+        rejected=std::string(error.what()).find("BDEC coefficient run exceeds block")==0;
+    }
+    check(rejected);
+}
+void testCbpPatternMatrix() {
+    for (unsigned pattern=0;pattern<64;++pattern) {
+        EeIpu ipu; setupNonIntra(ipu);
+        Stream s; s.raw(cbpCodes[pattern]);
+        for (unsigned b=0;b<6;++b) if (pattern&(32u>>b)) s.raw("1010"); // first (0,+1), EOB
+        s.put(0xabcdef01,32); feed(ipu,s);
+        ipu.write(EeIpu::Command,0x24010000);
+        check(drain(ipu).size()==768 && ipu.takeInterrupt());
+        check(ipu.read(EeIpu::Top)==0xabcdef01);
+    }
+}
 void testSkipAndFieldDct() {
     EeIpu ipu; setup(ipu);
     Stream s; s.put(0xa5,8); s.macro({32,32,-64,64,0,0}); s.put(0xabcdef01,32);
@@ -209,6 +310,6 @@ void testSkipAndFieldDct() {
 }
 }
 int main() {
-    try { testResidualPattern(); testLayoutAndPredictors(); testStarvationAndStartCode(); testScratchDma(); testAcPixelsAndPartialDma(); testEscapeRunBoundary(); testSkipAndFieldDct(); std::cout<<"BDEC state/output regressions passed\n"; }
+    try { testResidualPattern(); testLayoutAndPredictors(); testStarvationAndStartCode(); testScratchDma(); testAcPixelsAndPartialDma(); testEscapeRunBoundary(); testOverflowTrace(); testNonIntraBoundaries(); testCbpPatternMatrix(); testSkipAndFieldDct(); std::cout<<"BDEC state/output regressions passed\n"; }
     catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

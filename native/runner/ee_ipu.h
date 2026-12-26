@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cstdlib>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -29,11 +30,33 @@ class EeIpu {
     bool cscConverted{};
     std::array<int16_t,64> coefficients{};
     std::array<int,3> predictors{};
+    struct TraceEvent { char kind{}; unsigned position{}; uint32_t command{},bits{},value{},detail{}; };
+    bool traceEnabled{std::getenv("DRAKE_IPU_TRACE") != nullptr};
+    std::array<TraceEvent,16> trace{};
+    unsigned traceHead{},traceCount{};
     enum class BlockStage { Pattern, Dc, Ac, Output, Drain, Check, Prefix, Top };
     BlockStage blockStage{BlockStage::Dc};
     bool startCode{};
     unsigned codedPattern{};
     bool dataCommand() const { return (command>>28)==3 || (command>>28)==4; }
+    void traceEvent(char kind,uint32_t bits,unsigned value,unsigned detail=0) {
+        if (!traceEnabled) return;
+        trace[traceHead]={kind,bitPosition,command,bits,value,detail};
+        traceHead=(traceHead+1)%trace.size();
+        traceCount=std::min<unsigned>(traceCount+1,trace.size());
+    }
+    std::string traceText() const {
+        std::string text=" trace=";
+        const unsigned first=(traceHead+trace.size()-traceCount)%trace.size();
+        for (unsigned i=0;i<traceCount;++i) {
+            const auto& e=trace[(first+i)%trace.size()];
+            text+=e.kind;
+            text+="@"+std::to_string(e.position)+":cmd="+std::to_string(e.command)+
+                ",bits="+std::to_string(e.bits)+",value="+std::to_string(e.value)+
+                ",detail="+std::to_string(e.detail)+";";
+        }
+        return text;
+    }
     bool pull() {
         if (!fifoCount || buffered==2) return false;
         window[(windowHead+buffered)&1u]=fifo[fifoHead];
@@ -79,6 +102,7 @@ class EeIpu {
                 if(!peekWord(bits)) return;
                 const auto cbp=ipuBlockPattern(bits);
                 if(!cbp.length) throw std::runtime_error("Invalid BDEC coded block pattern");
+                traceEvent('P',bits,cbp.value,cbp.length);
                 advance(cbp.length);
                 codedPattern=cbp.value;
                 blockStage=BlockStage::Dc;
@@ -93,6 +117,7 @@ class EeIpu {
                 if (!peekWord(bits)) return;
                 const auto dc=decodeIpuDcSize(bits,blockNumber>=4);
                 if (!dc.length) throw std::runtime_error("Malformed BDEC DC prefix");
+                traceEvent('D',bits,dc.value,dc.length);
                 unsigned size=dc.value;
                 const unsigned raw=size?((bits<<(dc.length))>>(32-size)):0;
                 const int difference=size && !(raw&(1u<<(size-1)))?int(raw)-int((1u<<size)-1):int(raw);
@@ -109,6 +134,7 @@ class EeIpu {
                 if (!peekWord(bits)) return;
                 const auto ac=intra ? decodeIpuIntraAc(bits) : ipuResidualCode(bits,coefficientIndex==64);
                 if (!ac.length) throw std::runtime_error("Malformed BDEC AC prefix");
+                traceEvent('A',bits,ac.run,(ac.length<<16)|(ac.level&0xffffu));
                 if (ac.end) {
                     advance(ac.length);
                     std::array<int16_t,64> pixels{};
@@ -143,7 +169,8 @@ class EeIpu {
                         " block="+std::to_string(blockNumber)+" codedPattern="+std::to_string(codedPattern)+
                         " coefficientIndex="+std::to_string(coefficientIndex)+" acLength="+std::to_string(ac.length)+
                         " escape="+std::to_string(ac.escape)+" run="+std::to_string(run)+
-                        " next="+std::to_string(next)+" intra="+std::to_string(intra)+" bits="+std::to_string(bits));
+                        " next="+std::to_string(next)+" intra="+std::to_string(intra)+" bits="+std::to_string(bits)+
+                        (traceEnabled?traceText():std::string{}));
                 const unsigned scale=ipuQuantizerScale((command>>16)&31,(configuration&0x00400000u)!=0);
                 const int product=level*int(scale)*int(matrices[0][next]);
                 // Normal VLC sign is applied after magnitude truncation. Escape
@@ -231,10 +258,10 @@ class EeIpu {
                         decoded=decodeIpuPredictiveMacroblockType(bits);
                     else if (bits&0x80000000u) decoded={1,1};
                     else if (bits&0x40000000u) decoded={17,2};
-                    result=decoded.value;
-                    if (picture==3) result|=decoded.length<<16;
+                    result=decoded.value|(decoded.length<<16);
                 }
                 errorCode=!decoded.length;
+                traceEvent('V',bits,result,decoded.length);
                 advance(decoded.length);
                 vlcDecoded=true;
             }
