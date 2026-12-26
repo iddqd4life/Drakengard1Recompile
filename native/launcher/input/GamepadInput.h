@@ -13,7 +13,7 @@ class GamepadInput : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool connected READ connected NOTIFY statusChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
-    Q_PROPERTY(QString sourceLabel READ sourceLabel CONSTANT)
+    Q_PROPERTY(QString sourceLabel READ sourceLabel NOTIFY statusChanged)
     Q_PROPERTY(QStringList pressedTokens READ pressedTokens NOTIFY rawStateChanged)
     Q_PROPERTY(float leftX READ leftX NOTIFY rawStateChanged)
     Q_PROPERTY(float leftY READ leftY NOTIFY rawStateChanged)
@@ -37,6 +37,8 @@ public:
     float rightTrigger() const;
     void setEnabled(bool enabled);
     bool isEnabled() const;
+    void setTargetIndex(int index);
+    int targetIndex() const;
     Q_INVOKABLE void refresh();
 signals:
     void actionTriggered(drakengard::GamepadInput::Action action);

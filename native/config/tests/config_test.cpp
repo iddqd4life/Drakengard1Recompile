@@ -210,6 +210,24 @@ int main() {
             CHECK(defaults.binding(descriptor.context, descriptor.id) == descriptor.defaultBinding("keyboard"));
             CHECK(gamepadBindings.binding(descriptor.context, descriptor.id) == descriptor.defaultBinding("gamepad0"));
         }
+        auto keyboardProfile = ControlSettings::defaultProfile("keyboard");
+        keyboardProfile.buttons[14] = Binding{ControlKey::G};
+        const auto keyboardFromProfile = ActionBindings::fromProfile("custom_profile", keyboardProfile);
+        CHECK(keyboardFromProfile.version == 2 && keyboardFromProfile.profile == "custom_profile");
+        CHECK(keyboardFromProfile.device == "keyboard");
+        CHECK(keyboardFromProfile.binding("Menu", "menu_confirm") == Binding{ControlKey::G});
+        CHECK(keyboardFromProfile.binding("Ground", "ground_jump_talk") == Binding{ControlKey::G});
+        CHECK(keyboardFromProfile.binding("Menu", "menu_back") == catalog[1].defaultBinding("keyboard"));
+        CHECK(keyboardFromProfile.validate().empty() && keyboardFromProfile.findConflicts().empty());
+        auto gamepadProfile = ControlSettings::defaultProfile("gamepad7");
+        gamepadProfile.buttons[15] = Binding{PadToken::None};
+        const auto gamepadFromProfile = ActionBindings::fromProfile("custom_gamepad", gamepadProfile);
+        CHECK(gamepadFromProfile.version == 2 && gamepadFromProfile.profile == "custom_gamepad");
+        CHECK(gamepadFromProfile.device == "gamepad7");
+        CHECK(gamepadFromProfile.binding("Ground", "ground_attack") == Binding{PadToken::None});
+        CHECK(gamepadFromProfile.binding("Strafe", "strafe_fire") == Binding{PadToken::None});
+        CHECK(gamepadFromProfile.binding("Menu", "menu_confirm") == catalog[0].defaultBinding("gamepad7"));
+        CHECK(gamepadFromProfile.validate().empty() && gamepadFromProfile.findConflicts().empty());
         const auto readTemplate = [&](const char* name) {
             std::ifstream templateFile(std::filesystem::path(DRAKENGARD_SOURCE_DIR) / "config" / name, std::ios::binary);
             CHECK(templateFile);

@@ -157,7 +157,8 @@ void publishCaptureNeutral() {
 bool directMouseAllowed() {
     const char* legacy=std::getenv("DRAKENGARD_LEGACY_PAD");
     const char* hidden=std::getenv("DRAKENGARD_DIAGNOSTIC_HIDDEN");
-    return !(legacy && legacy[0]=='1' && legacy[1]=='\0') &&
+    return drakengard::isKeyboardDevice(controlSettings.activeProfile().device) &&
+        !(legacy && legacy[0]=='1' && legacy[1]=='\0') &&
         !std::getenv("DRAKENGARD_PAD_CONTROL") &&
         !(hidden && std::strcmp(hidden,"1")==0) &&
         !drakengard::testMenuEnabled();
@@ -167,7 +168,7 @@ void releaseDirectMouseCapture() {
     if (mouseCaptured && IsWindowReady()) EnableCursor();
     mouseCaptured=false;
     discardMouseSample=false;
-    drakengard::directInputResetMouseAccumulation();
+    drakengard::directInputResetMouseLook();
 }
 void pollDirectMouseCapture() {
     if (!IsWindowReady()) return;

@@ -280,6 +280,8 @@ private:
     SaveManager savesManager() const;
     QString actionBindingsFilePath(const QString& profile) const;
     void loadActionBindingsForProfile(const QString& profile);
+    void syncGamepadTarget();
+    void refreshAfterGame();
     bool actionBindingsAllowProfileChange();
     bool preflightControlsSave(QString* error);
     bool preflightActionBindingsSave(QString* error);
@@ -312,7 +314,7 @@ private:
     ExpectedHashes expected;
     GameConfig config;
     bool validConfig = false, verifying = false, pending = false, isDirty = false;
-    bool launching = false, launchAfter = false;
+    bool launching = false, launchAfter = false, gameStartedForRefresh = false;
     QString errorConfig, launchErr, status, verificationMessageText;
     VerificationResult verified;
     QVariantList fileRows;

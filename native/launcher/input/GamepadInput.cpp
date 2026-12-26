@@ -21,6 +21,8 @@ void GamepadInput::setEnabled(bool enabled) {
     if (!enabled) applyRawState({});
 }
 bool GamepadInput::isEnabled() const { return enabled_; }
+void GamepadInput::setTargetIndex(int index) { backend_->setTargetIndex(index); }
+int GamepadInput::targetIndex() const { return backend_->targetIndex(); }
 void GamepadInput::refresh() { backend_->refresh(); }
 void GamepadInput::applyRawState(const RawGamepadMapper::State& state) {
     const auto result = enabled_ ? rawMapper_.update(state) : (rawMapper_.reset(), RawGamepadMapper::Result{});

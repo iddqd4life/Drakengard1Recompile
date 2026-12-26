@@ -1334,13 +1334,14 @@ private slots:
         controller.setControlDevice("gamepad2");
         QCOMPARE(controller.controlDevice(), QString("gamepad2"));
         QCOMPARE(controller.controlDeviceLabel(), QString("Геймпад 3"));
+        QCOMPARE(controller.gamepadSourceLabel(), QString("Геймпад 3"));
         controller.handlePadRawState({});
         log = controller.gamepadEventLog();
         QCOMPARE(log.size(), 4);
         event = log.at(3).toMap();
         QCOMPARE(event.value("event").toString(), QString("Start"));
         QCOMPARE(event.value("value").toString(), QString("Released"));
-        QCOMPARE(event.value("device").toString(), QString("Геймпад 1"));
+        QCOMPARE(event.value("device").toString(), QString("Геймпад 3"));
         controller.clearGamepadEventLog();
         QVERIFY(controller.gamepadEventLog().isEmpty());
 
@@ -2678,6 +2679,47 @@ private slots:
     }
 
 #if !defined(Q_OS_WIN)
+    void runnerConfigChangesRefreshLauncherState() {
+        Fixture f;
+        QVERIFY(f.create());
+        QVERIFY(f.install(f.iso, {}, {}));
+        auto bindings = drakengard::ActionBindings::defaults("default_gamepad", "gamepad2");
+        QVERIFY(bindings.setBinding("Menu", "menu_confirm", drakengard::PadToken::SOUTH));
+        const QString bindingsPath = f.root + "/config/Bindings.default_gamepad.ini";
+        const auto serialized = bindings.serialize();
+        QVERIFY(serialized.find("menu_confirm=SOUTH") != std::string::npos);
+        QVERIFY(writeFile(bindingsPath, QByteArray(serialized.data(), static_cast<qsizetype>(serialized.size()))));
+        const QString stub = f.root + "/Drakengard";
+        const QString config = launcher::GameConfig::configPath(f.root);
+        const QByteArray script = QString("#!/bin/sh\n"
+            "sed -i 's/active=default_keyboard/active=default_gamepad/; s/device=gamepad0/device=gamepad2/' '%1'\n"
+            "printf '\\n[Mouse]\\nsensitivity=0.37\\ninvert_x=1\\ninvert_y=0\\ncenter_rate=0.42\\n' >> '%1'\n"
+            "sed -i 's/=SOUTH/=EAST/g' '%2'\n")
+            .arg(config, bindingsPath).toUtf8();
+        QVERIFY(writeFile(stub, script));
+        QVERIFY(QFile::setPermissions(stub, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        launcher::LauncherController controller(f.root, f.expected);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.ready(), 5000);
+        QVERIFY(!controller.pad.isEnabled());
+        controller.launchGame();
+        QVERIFY(!controller.pad.isEnabled());
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.gameActive(), 5000);
+        QCOMPARE(controller.activeControlProfile(), QString("default_gamepad"));
+        QCOMPARE(controller.controlDevice(), QString("gamepad2"));
+        QCOMPARE(controller.gamepadSourceLabel(), QString("Геймпад 3"));
+        QVERIFY(controller.pad.isEnabled());
+        QVERIFY(qAbs(controller.mouseSensitivity() - 0.37) < 0.001);
+        QVERIFY(controller.mouseInvertX());
+        QVERIFY(qAbs(controller.mouseCenterRate() - 0.42) < 0.001);
+        QVERIFY2(controller.actionBindingsError().isEmpty(), qPrintable(controller.actionBindingsError()));
+        QCOMPARE(actionRow(controller, "menu_confirm").value("token").toString(), QString("EAST"));
+        controller.adjustAxisSensitivity(0, true);
+        QVERIFY(controller.saveControls());
+        QVERIFY(readBytes(config).contains("sensitivity=0.37"));
+        QVERIFY(readBytes(config).contains("invert_x=1"));
+        QVERIFY(readBytes(bindingsPath).contains("menu_confirm=EAST"));
+    }
+
     void gamepadIsSuppressedUntilStubProcessFinishes() {
         ScopedEnvironment debugTab("DRAKENGARD_DEBUG_TAB", "1");
         Fixture f;

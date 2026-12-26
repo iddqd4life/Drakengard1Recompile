@@ -228,6 +228,23 @@ ActionBindings ActionBindings::defaults(std::string_view profile, std::string_vi
     return result;
 }
 
+ActionBindings ActionBindings::fromProfile(std::string_view profileName, const ControlProfile& profile) {
+    ActionBindings result;
+    result.version = 2;
+    result.profile = fallbackProfile(profileName);
+    result.device = normalizeDevice(profile.device);
+    result.bindings.clear();
+    for (const auto& descriptor : actionCatalog()) {
+        Binding binding = descriptor.defaultBinding(result.device);
+        std::size_t slot = 0;
+        if (buttonSlot(descriptor.output, slot) &&
+            validActionBindingForDevice(result.device, profile.buttons[slot]))
+            binding = profile.buttons[slot];
+        result.bindings[std::string(descriptor.context)][std::string(descriptor.id)] = binding;
+    }
+    return result;
+}
+
 ActionBindings ActionBindings::parse(std::string_view text, std::string_view expectedProfile, std::string* error) {
     return parse(text, expectedProfile, std::string_view{}, error);
 }

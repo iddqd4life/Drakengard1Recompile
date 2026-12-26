@@ -91,39 +91,6 @@ QString deviceLabel(std::string_view device) {
     if (index >= 0) return QStringLiteral("Геймпад %1").arg(index + 1);
     return qsv(device);
 }
-drakengard::ActionBindings actionBindingsFromProfile(std::string_view profileName,
-                                                     const drakengard::ControlProfile& profile) {
-    static constexpr std::array<std::pair<drakengard::PadToken, std::size_t>, 16> outputSlots{{
-        {drakengard::PadToken::SELECT, 0}, {drakengard::PadToken::L3, 1}, {drakengard::PadToken::R3, 2},
-        {drakengard::PadToken::START, 3}, {drakengard::PadToken::DPAD_UP, 4}, {drakengard::PadToken::DPAD_RIGHT, 5},
-        {drakengard::PadToken::DPAD_DOWN, 6}, {drakengard::PadToken::DPAD_LEFT, 7}, {drakengard::PadToken::L2, 8},
-        {drakengard::PadToken::R2, 9}, {drakengard::PadToken::L1, 10}, {drakengard::PadToken::R1, 11},
-        {drakengard::PadToken::NORTH, 12}, {drakengard::PadToken::EAST, 13}, {drakengard::PadToken::SOUTH, 14},
-        {drakengard::PadToken::WEST, 15}
-    }};
-    const auto validForDevice = [](std::string_view device, const drakengard::Binding& binding) {
-        if (drakengard::isKeyboardDevice(device))
-            return std::holds_alternative<drakengard::ControlKey>(binding.token);
-        if (drakengard::gamepadIndex(device) < 0) return false;
-        return std::holds_alternative<drakengard::PadToken>(binding.token);
-    };
-    drakengard::ActionBindings result;
-    result.version = 2;
-    result.profile = std::string(profileName);
-    result.device = profile.device;
-    result.bindings.clear();
-    for (const auto& descriptor : drakengard::actionCatalog()) {
-        drakengard::Binding binding = descriptor.defaultBinding(profile.device);
-        for (const auto& [output, slot] : outputSlots) {
-            if (output != descriptor.output) continue;
-            const auto& candidate = profile.buttons[slot];
-            if (validForDevice(profile.device, candidate)) binding = candidate;
-            break;
-        }
-        result.bindings[std::string(descriptor.context)][std::string(descriptor.id)] = binding;
-    }
-    return result;
-}
 QStringList actionContextOrder() {
     QStringList result;
     for (const auto& descriptor : drakengard::actionCatalog()) {
@@ -232,14 +199,18 @@ LauncherController::LauncherController(QString gameDir, ExpectedHashes hashes, Q
             }
         }
     });
-    connect(&game, &Launcher::started, this, [this] { logEvent("Game started"); launching=false; launchAfter=false; launchErr.clear(); status.clear(); emit statusChanged(); emit gameRunningChanged(); emit savesChanged(); emit gameStarted(); });
+    connect(&game, &Launcher::started, this, [this] { gameStartedForRefresh=true; logEvent("Game started"); launching=false; launchAfter=false; launchErr.clear(); status.clear(); emit statusChanged(); emit gameRunningChanged(); emit savesChanged(); emit gameStarted(); });
     connect(&game, &Launcher::finished, this, [this](int code, QProcess::ExitStatus state) {
         logEvent(QString("Game finished exitCode=%1 crashed=%2").arg(code).arg(state == QProcess::CrashExit));
-        launching=false; launchAfter=false; pad.setEnabled(true);
+        launching=false; launchAfter=false;
         status = state == QProcess::CrashExit ? QString("Игра завершилась с ошибкой (код %1)").arg(code) : QString("Игра завершена. Код выхода: %1").arg(code);
-        emit statusChanged(); emit gameRunningChanged(); refreshSaves(); emit gameFinished(code, state == QProcess::CrashExit);
+        emit statusChanged(); emit gameRunningChanged();
+        if (gameStartedForRefresh) refreshAfterGame();
+        gameStartedForRefresh=false;
+        syncGamepadTarget();
+        refreshSaves(); emit gameFinished(code, state == QProcess::CrashExit);
     });
-    connect(&game, &Launcher::errorOccurred, this, [this](const QString& e) { finishLaunchError(e); });
+    connect(&game, &Launcher::errorOccurred, this, [this](const QString& e) { if (gameStartedForRefresh) { refreshAfterGame(); gameStartedForRefresh=false; } finishLaunchError(e); });
     connect(&pad, &drakengard::GamepadInput::statusChanged, this, &LauncherController::gamepadStatusChanged);
     connect(&pad, &drakengard::GamepadInput::rawStateChanged, this, &LauncherController::gamepadRawChanged);
     connect(&pad, &drakengard::GamepadInput::rawStateChanged, this, [this] {
@@ -249,7 +220,7 @@ LauncherController::LauncherController(QString gameDir, ExpectedHashes hashes, Q
         handlePadRawButton(token, pad.pressedTokens());
     });
     connect(&pad, &drakengard::GamepadInput::actionTriggered, this, [this](auto action) {
-        if (!gameActive() && !suppressPadNavigation && !(captureActive && captureType == "pad"))
+        if (!gameActive() && !suppressPadNavigation && !captureActive)
             emit gamepadAction(static_cast<int>(action));
     });
     validConfig = GameConfig::read(configFile, &config, &errorConfig);
@@ -272,6 +243,7 @@ LauncherController::LauncherController(QString gameDir, ExpectedHashes hashes, Q
             ? "default_keyboard" : profileDefaults.active;
     savedControls = controls;
     loadActionBindingsForProfile(QString::fromStdString(controls.active));
+    syncGamepadTarget();
     refreshSaves();
     if (gameVolume > 0) {
         lastNonZeroVolume = gameVolume;
@@ -584,7 +556,7 @@ void LauncherController::finishLaunchError(const QString& message) {
     logEvent("Launch failed: " + message);
     launchAfter=false;
     launching=false;
-    pad.setEnabled(!game.isRunning());
+    syncGamepadTarget();
     launchErr=message;
     status=message;
     emit statusChanged();
@@ -596,7 +568,7 @@ void LauncherController::cancelLaunchIntent() {
     if (!launchAfter) return;
     launchAfter=false;
     launching=false;
-    pad.setEnabled(!game.isRunning());
+    syncGamepadTarget();
     status="Запуск отменён: изменён выбранный путь.";
     emit statusChanged();
     emit gameRunningChanged();
@@ -748,6 +720,68 @@ QString LauncherController::actionBindingsFilePath(const QString& profile) const
         fsPath(QDir(dir).filePath("config")), profile.toStdString()));
 }
 
+void LauncherController::syncGamepadTarget() {
+    const int index = drakengard::gamepadIndex(controls.activeProfile().device);
+    if (index < 0) {
+        pad.setEnabled(false);
+        return;
+    }
+    pad.setTargetIndex(index);
+    pad.setEnabled(!gameActive());
+}
+
+void LauncherController::refreshAfterGame() {
+    GameConfig refreshed;
+    QString error;
+    validConfig = GameConfig::read(configFile, &refreshed, &error);
+    if (validConfig) {
+        config = std::move(refreshed);
+        configOriginalBytes = config.rawBytes();
+        controls = config.controls();
+        const auto defaults = drakengard::ControlSettings::defaults();
+        for (const auto& [name, profile] : defaults.profiles)
+            if (!controls.profiles.contains(name)) controls.profiles.emplace(name, profile);
+        if (!controls.profiles.contains(controls.active))
+            controls.active = controls.profiles.contains("default_keyboard")
+                ? "default_keyboard" : defaults.active;
+        savedControls = controls;
+        controlsIOError = false;
+        controlError.clear();
+        gameVolume = config.volume() >= 0 && config.volume() <= 100 ? config.volume() : 5;
+        lastNonZeroVolume = config.lastVolume() > 0 && config.lastVolume() <= 100 ? config.lastVolume() : 5;
+        activeSaveSlotValue = qMax(1, config.activeSlot());
+        iso = GameConfig::resolvePath(dir, config.iso());
+        bootElf = GameConfig::resolvePath(dir, config.bootElf());
+        savedIso = iso;
+        isDirty = false;
+        errorConfig.clear();
+    } else {
+        errorConfig = error;
+        controlsIOError = true;
+        controlError = error;
+    }
+    controlsDirtyState = false;
+    pendingBindingsRemovals.clear();
+    captureActive = false;
+    captureType.clear();
+    captureId.clear();
+    captureActionId.clear();
+    captureActionContext.clear();
+    deferredPadToken.clear();
+    suppressPadNavigation = false;
+    actionBindingsDirtyState = false;
+    actionBindingsIOError = false;
+    mouseErrorText.clear();
+    debugSettingsErrorText.clear();
+    loadActionBindingsForProfile(QString::fromStdString(controls.active));
+    syncGamepadTarget();
+    emit configChanged();
+    emit controlsChanged();
+    emit actionBindingsChanged();
+    emit mouseChanged();
+    emit debugSettingsChanged();
+}
+
 void LauncherController::loadActionBindingsForProfile(const QString& profile) {
     actionBindingsProfile = profile;
     actionBindingsErrorText.clear();
@@ -771,7 +805,7 @@ void LauncherController::loadActionBindingsForProfile(const QString& profile) {
     const QString shown = QDir(dir).relativeFilePath(path);
     const auto defaultsForProfile = [&] {
         actionBindingsData = profileIt != controls.profiles.end()
-            ? actionBindingsFromProfile(profileStd.toStdString(), profileIt->second)
+            ? drakengard::ActionBindings::fromProfile(profileStd.toStdString(), profileIt->second)
             : drakengard::ActionBindings::defaults(profileStd.toStdString(), device);
         actionBindingsData.profile = profileStd.toStdString();
         actionBindingsData.device = device;
@@ -1106,6 +1140,7 @@ void LauncherController::selectControlProfile(const QString& name) {
     captureActionId.clear(); captureActionContext.clear();
     controlsDirtyState = controls.serialize() != savedControls.serialize();
     loadActionBindingsForProfile(QString::fromStdString(controls.active));
+    syncGamepadTarget();
     emit controlsChanged();
 }
 void LauncherController::createControlProfile(const QString& baseProfile) {
@@ -1152,12 +1187,13 @@ void LauncherController::createControlProfile(const QString& baseProfile) {
         }
     }
     if (!loaded)
-        actionBindingsData = actionBindingsFromProfile(name.toStdString(), profile);
+        actionBindingsData = drakengard::ActionBindings::fromProfile(name.toStdString(), profile);
     actionBindingsData.profile = name.toStdString();
     actionBindingsData.device = profile.device;
     actionBindingsErrorText.clear();
     actionBindingsMessageText.clear();
     actionBindingsDirtyState = true;
+    syncGamepadTarget();
     if (actionContextId.isEmpty() || !actionContextOrder().contains(actionContextId))
         actionContextId = actionContextOrder().value(0);
     emit controlsChanged();
@@ -1201,7 +1237,10 @@ void LauncherController::deleteControlProfile(const QString& name) {
     controlsDirtyState = controls.serialize() != savedControls.serialize();
     controlError.clear(); captureActive = false; captureType.clear(); captureId.clear();
     captureActionId.clear(); captureActionContext.clear();
-    if (wasActive) loadActionBindingsForProfile(QString::fromStdString(controls.active));
+    if (wasActive) {
+        loadActionBindingsForProfile(QString::fromStdString(controls.active));
+    }
+    syncGamepadTarget();
     emit controlsChanged();
 }
 void LauncherController::resetControlProfile() {
@@ -1235,6 +1274,7 @@ void LauncherController::setControlDevice(const QString& device) {
         return;
     }
     if (controls.activeProfile().device == next) {
+        syncGamepadTarget();
         controlError.clear();
         emit controlsChanged();
         return;
@@ -1257,6 +1297,7 @@ void LauncherController::setControlDevice(const QString& device) {
     actionBindingsErrorText.clear();
     actionBindingsMessageText.clear();
     actionBindingsDirtyState = true;
+    syncGamepadTarget();
     emit controlsChanged();
     emit actionBindingsChanged();
 }

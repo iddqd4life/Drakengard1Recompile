@@ -349,15 +349,41 @@ int main(int argc, char** argv) {
     const auto configDir = base / "config";
     refreshActionBindings(actionBindings, configDir, config.controls.active, config.controls.activeProfile().device);
     configManager.addListener([&](const drakengard::config::DrakengardConfig& cfg) {
+        const auto previousDevice = actionBindings.device;
         drakengard::configureDirectInput({cfg.mouse.sensitivity, cfg.mouse.invertX,
                                           cfg.mouse.invertY, cfg.mouse.centerRate});
         refreshActionBindings(actionBindings, configDir, cfg.controls.active, cfg.controls.activeProfile().device);
+        if (previousDevice != cfg.controls.activeProfile().device)
+            drakengard::directInputResetMouseLook();
         applyHostPadControls(effectiveControls(cfg, actionBindings));
     });
     drakengard::configureDirectInput({config.mouse.sensitivity, config.mouse.invertX,
                                       config.mouse.invertY, config.mouse.centerRate});
     applyHostPadControls(effectiveControls(config, actionBindings));
     drakengard::configureTestMenu(config.debug.testMenu, &configManager);
+    drakengard::configureTestMenuControls(configDir,
+        [&](const drakengard::ActionBindings& candidate, std::string* error) {
+            const auto snapshot = configManager.snapshot();
+            if (candidate.profile != snapshot.controls.active ||
+                candidate.device != snapshot.controls.activeProfile().device) {
+                if (error) *error = "Active profile or device changed";
+                return false;
+            }
+            const auto validation = candidate.validate();
+            const auto conflicts = candidate.findConflicts();
+            if (!validation.empty() || !conflicts.empty()) {
+                if (error) *error = !validation.empty() ? validation.front() : conflicts.front();
+                return false;
+            }
+            actionBindings.profile = candidate.profile;
+            actionBindings.device = candidate.device;
+            actionBindings.bindings = candidate;
+            actionBindings.applied = true;
+            actionBindings.attempted = true;
+            applyHostPadControls(effectiveControls(snapshot, actionBindings));
+            if (error) error->clear();
+            return true;
+        });
     setDefaultEnvironment(iniMode);
     if (!nativeSaveDir)
         nativeSaveDir = iniMode ? (base / "saves") : (std::filesystem::current_path() / "saves");

@@ -20,6 +20,7 @@ ApplicationWindow {
     property int navIndex: 0
     property int contentIndex: 0
     property string controlTab: "Назначения"
+    property bool controlTabInitialized: false
     property int wizardStep: 0
     property int wizardControlIndex: 0
     property string pickerMode: ""
@@ -214,7 +215,10 @@ ApplicationWindow {
         if (currentPage === "Debug") refreshDebugLog()
         closeProfileComboMenu()
     }
-    onControlTabChanged: closeProfileComboMenu()
+    onControlTabChanged: {
+        closeProfileComboMenu()
+        if (controlTabInitialized) controller.cancelCapture()
+    }
     Timer { interval: 500; repeat: true; running: window.currentPage === "Debug"; onTriggered: window.refreshDebugLog() }
     function setBigPicture(on) {
         if (bigPicture === on) return
@@ -428,6 +432,7 @@ ApplicationWindow {
     }
 
     Component.onCompleted: {
+        controlTabInitialized = true
         profileFilter = controller.controlDeviceType
         lastActiveProfile = controller.activeControlProfile
         const size = controller.loadUiGeometry()

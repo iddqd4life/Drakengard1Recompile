@@ -37,6 +37,7 @@ public:
 
     static ActionBindings defaults(std::string_view profile = "default_keyboard",
                                    std::string_view device = "keyboard");
+    static ActionBindings fromProfile(std::string_view profileName, const ControlProfile& profile);
     static ActionBindings parse(std::string_view text, std::string_view expectedProfile = {},
                                 std::string* error = nullptr);
     static ActionBindings parse(std::string_view text, std::string_view expectedProfile,
