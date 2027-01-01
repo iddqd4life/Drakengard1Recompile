@@ -28,11 +28,11 @@ REVIEWED_GRAPHIFY_ARTIFACTS = {
     "graphify-out/.graphify_build.json":
         "5921178dee54815db9f3e0190c93ddbb86c1209248a6c08a85490d510f623e65",
     "graphify-out/.graphify_labels.json":
-        "8a81a9316cd8277e89bcdf66205f16651d450892b9cafc52354e7b6ab04bcc18",
+        "403ec5b8d7aa068f0ef5c41a01723803fb70b99f7a3ba7e9f28ff6bef3bc5ee1",
     "graphify-out/GRAPH_REPORT.md":
-        "9a402b39e7e2f00088ebb237241597ac88c80421f4659e3b0874b311361959ee",
+        "b3649306d89df8ef010cd4df50b404e9425790559bba72530e6f1378422ddbcb",
     "graphify-out/graph.json":
-        "d9b6a7fe75abcf96712bef8138b03a5daff940d1a9a0aa3ef525ea697e192f74",
+        "c95bb6634cf9111706b893f3ba17986d16d529b5fdacb0ab67244e347d7fd8e5",
 }
 # Explicitly requested and visually reviewed progress images.
 REVIEWED_IMAGES = {
