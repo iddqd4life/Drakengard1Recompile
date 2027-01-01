@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(native_sprite_direct_semantic_tests LANGUAGES CXX)
+
+enable_testing()
+add_executable(native_sprite_direct_semantic_tests semantic_tests.cpp)
+target_compile_features(native_sprite_direct_semantic_tests PRIVATE cxx_std_20)
+target_link_options(native_sprite_direct_semantic_tests PRIVATE -static)
+add_test(NAME native_sprite_direct_semantic_tests COMMAND native_sprite_direct_semantic_tests)

@@ -63,7 +63,15 @@ inline bool nativeWeaponHudDigitSource(std::span<const uint8_t>b,std::span<const
  const bool pulse=nativeHudU32(b,pulseAddress)!=0;const uint32_t alpha=pulse?nativeHudU32(b,manager+0xcb4u):64u,scale=pulse?nativeHudU32(b,manager+0xcb8u):0x3f800000u;
  return r.x==x&&r.y==460&&r.depth==0xffffu&&r.alpha==alpha&&r.red==128u&&r.green==128u&&r.blue==128u&&r.w==14&&r.h==-1&&r.sx==14*(digit-'0')&&r.sy==0&&r.sw==14&&r.sh==-1&&r.bindingHint==0x3000&&r.updateBinding==1u&&std::bit_cast<uint32_t>(a.scale)==scale;
 }
- struct NativeSpriteDirectPlan {uint32_t owner{},caller{},returnPc{};uint64_t v0{},v1{};};
+ struct NativeSpriteDirectPlan {uint32_t owner{},caller{},returnPc{};uint64_t v0{},v1{};bool returnRegistersUnused{};};
+ // Check the legacy packed-coordinate interval without constructing a
+ // destination coordinate. `edge` is the integer BR displacement for the
+ // zero-angle/unit-scale path. Actual sprite edges are in [1, 4096]; reject
+ // everything else before subtraction so the helper is defined for all int64.
+ inline bool nativeSpritePackedAxisAdmitted(int32_t origin,int64_t edge,int32_t minimum,int32_t maximum)noexcept{
+  if(edge<0||edge>4096)return false;
+  return int64_t(origin)>=int64_t(minimum)-edge&&int64_t(origin)<=int64_t(maximum)-edge;
+ }
 inline std::optional<NativeSpriteDirectPlan> prepareNativeSpriteDirect(std::span<const uint8_t> ram,uint32_t pc,
  std::span<const uint32_t,32> gpr,float angle=0.f,float scale=1.f,bool minimapGroup=false)noexcept {
  constexpr uint32_t builder=0x4f94f0;
@@ -123,8 +131,16 @@ inline std::optional<NativeSpriteDirectPlan> prepareNativeSpriteDirect(std::span
  if(caller==0x2be92cu){uint64_t id{};if(!nativeHudContentIdentity(ram,t,id)||!nativeWeaponHudPanelSource(ram,gpr,a,t,id))return {};}
  if(caller==0x2be370u&&!nativeWeaponHudDigitSource(ram,gpr,aa,t))return {};
  if(caller==0x2bb604u){uint64_t id{};if(!nativeHudContentIdentity(ram,t,id)||!nativeHealthPipDirectSource(a,t,id))return {};}
- const int64_t w=a.w<0?t.width:a.w,h=a.h<0?t.height:a.h,sw=a.sw<0?t.width:a.sw,sh=a.sh<0?t.height:a.sh;
- if(w<=0||h<=0||w>4096||h>4096||sw<=0||sh<=0||a.sx<0||a.sy<0||int64_t(a.sx)+sw>t.width||int64_t(a.sy)+sh>t.height)return {};
+  const int64_t w=a.w<0?t.width:a.w,h=a.h<0?t.height:a.h,sw=a.sw<0?t.width:a.sw,sh=a.sh<0?t.height:a.sh;
+  if(w<=0||h<=0||w>4096||h>4096||sw<=0||sh<=0||a.sx<0||a.sy<0||int64_t(a.sx)+sw>t.width||int64_t(a.sy)+sh>t.height)return {};
+  // For this exact outer caller, the return registers are dead before use.
+  // Keep the original zero-angle/unit-scale admission boundary, but avoid
+  // calculating the CPU corner and packed XYZ values entirely.
+  if(pc==0x2a9754u&&caller==0x212eacu&&angle==0.f&&scale==1.f){
+   if(!nativeSpritePackedAxisAdmitted(a.x,w-w/2,-1728,2367)||
+      !nativeSpritePackedAxisAdmitted(a.y,h-h/2,-1808,2287))return {};
+   return NativeSpriteDirectPlan{owner,caller,ret,0,0,true};
+  }
  int64_t x=a.x,y=a.y;NativeHudAlternateQuad q{};
  if(alt){
   if(!decodeNativeHudAlternateQuad(aa,t,q)||aa.scale<0.f||aa.scale>4.f||aa.alignment>9||aa.scaleMode>2)return {};
@@ -151,7 +167,7 @@ inline std::optional<NativeSpriteDirectPlan> prepareNativeSpriteDirect(std::span
  const uint64_t xyz=z|yp|uint64_t(xx);
  // 2C0C28 returns depth in v0 and BR XYZ in v1; 2C04C8 matches
  // 2A9754's final packed XYZ/v1 Y. No caller reads either before write.
- if(pc==0x2c0c28)return NativeSpriteDirectPlan{owner,caller,ret,z,xyz};
- return NativeSpriteDirectPlan{owner,caller,ret,xyz,pc==0x2a931c?z:yp};
+  if(pc==0x2c0c28)return NativeSpriteDirectPlan{owner,caller,ret,z,xyz,false};
+  return NativeSpriteDirectPlan{owner,caller,ret,xyz,pc==0x2a931c?z:yp,false};
 }
 }
