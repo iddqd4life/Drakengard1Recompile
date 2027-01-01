@@ -74,10 +74,14 @@ int main(int argc,char** argv){
             // Solid synthetic 5x3 indexed4 source. Index 1 is red with alpha
             // 128; dimensions deliberately odd to exercise center truncation.
             // Expected coverage comes from authored integer half extents (2,1),
-            // independently scaled edges, rotation about (2,2), corner
-            // truncation, then OpenGL pixel-center coverage:
+            // independently scaled edges, rotation about (2,2), and per-corner
+            // truncation, followed by OpenGL pixel-center coverage. For the
+            // +90 case the ordered corners are (1,4),(0,-1),(4,4),(4,-1):
+            // the left edge is slanted, not a constant x=1 bbox edge. Readback
+            // row masks below assume the current GL raster edge convention;
+            // pixels exactly on an edge can vary with GL edge rules/driver.
             // e1d0: x[-1,6),y[0,5) -> mask 3f on rows 0..4;
-            // e55c (+90): x[1,4),y[-1,4) -> mask 0e on rows 0..3;
+            // e55c (+90): mask 0f,0f,0e,0e on rows 0..3;
             // e958 (-90): x[0,3),y[0,5) -> mask 07 on rows 0..4.
             // Source alpha 128 * modulation .5 produces 64; pause test 21001
             // writes destination alpha, while 33001 masks it (clear alpha 255).
@@ -89,7 +93,7 @@ int main(int argc,char** argv){
             struct MarkerFixture{uint32_t caller,test,depth;float angle,scale;std::array<uint8_t,8> rows;uint8_t expectedInsideAlpha;};
             const std::array<MarkerFixture,3> fixtures{{
                 {0x26e1d0u,0x33001u,53000u,0.f,1.5f,{0x3f,0x3f,0x3f,0x3f,0x3f,0,0,0},255},
-                {0x26e55cu,0x21001u,53000u,1.57079637f,1.f,{0x0e,0x0e,0x0e,0x0e,0,0,0,0},64},
+                {0x26e55cu,0x21001u,53000u,1.57079637f,1.f,{0x0f,0x0f,0x0e,0x0e,0,0,0,0},64},
                 {0x26e958u,0x33001u,54000u,-1.57079637f,1.f,{0x07,0x07,0x07,0x07,0x07,0,0,0},255}
             }};
             auto makeMarker=[&](uint32_t caller,uint32_t test,uint32_t depth,float angle,float scale){
@@ -218,14 +222,14 @@ int main(int argc,char** argv){
             for(int y=0;y<8;++y)for(int x=0;x<8;++x){const bool inside=(rows[y]&(1u<<x))!=0;const size_t j=((7-y)*8+x)*4;
                 if(pix[j]>8)actualRows[y]|=uint8_t(1u<<x);
                 if(!reported&&(std::abs(int(pix[j])-(inside?128:0))>1||pix[j+1]!=0||std::abs(int(pix[j+2])-(inside?127:255))>1)){std::cerr<<"exact-corner fixed coverage mismatch for x="<<fx<<" y="<<fy<<" w="<<fw<<" h="<<fh<<" angle="<<angle<<" scale="<<scale<<" pixel=("<<x<<","<<y<<") got=("<<int(pix[j])<<","<<int(pix[j+1])<<","<<int(pix[j+2])<<") expected=("<<(inside?128:0)<<",0,"<<(inside?127:255)<<")\n";pass=false;reported=true;}}
-            if(reported)std::cerr<<"observed framebuffer row masks:";if(reported)for(auto row:actualRows)std::cerr<<" 0x"<<std::hex<<unsigned(row)<<std::dec; if(reported)std::cerr<<"\n";
+             if(reported)std::cerr<<"observed framebuffer row masks:";if(reported)for(auto row:actualRows)std::cerr<<" 0x"<<std::hex<<unsigned(row)<<std::dec; if(reported)std::cerr<<"\n";
         };
         // 0 angle, fractional scale, both rotation signs, and upper scale /
         // angle acceptance boundaries. Rows are authored expected coverage.
         exactDraw(0.f,1.f,{0,0x0f,0x0f,0,0,0,0,0},true);
         exactDraw(0.f,1.5f,{0x1f,0x1f,0x1f,0,0,0,0,0},true);
-        exactDraw(1.57079637f,1.f,{0x06,0x06,0x06,0x06,0,0,0,0},true);
-        exactDraw(-1.57079637f,1.f,{0x06,0x06,0x06,0x06,0,0,0,0},true);
+        exactDraw(1.57079637f,1.f,{0x07,0x07,0x06,0x06,0,0,0,0},true);
+        exactDraw(-1.57079637f,1.f,{0x06,0x06,0x07,0x07,0,0,0,0},true);
         exactDraw(0.f,64.f,{0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff},true);
         exactDraw(0.f,std::bit_cast<float>(1u),{0,0,0,0,0,0,0,0},true); // minimum positive subnormal
         exactDraw(std::bit_cast<float>(0x43490f80u),0.f,{0,0,0,0,0,0,0,0},true); // max admitted angle
@@ -277,8 +281,8 @@ int main(int argc,char** argv){
                 if(std::abs(int(pix[j])-(inside?128:0))>1||pix[j+1]!=0||std::abs(int(pix[j+2])-(inside?127:255))>1){std::cerr<<"alternate fixed coverage mismatch angle="<<angle<<" scale="<<sx<<","<<sy<<" pixel=("<<x<<","<<y<<") got=("<<int(pix[j])<<","<<int(pix[j+1])<<","<<int(pix[j+2])<<") expected=("<<(inside?128:0)<<",0,"<<(inside?127:255)<<")\n";pass=false;return;}}
         };
         alternateExactDraw(0.f,1.5f,.5f,{0,0x1f,0,0,0,0,0,0});
-        alternateExactDraw(1.57079637f,1.f,1.f,{0x06,0x06,0x06,0x06,0,0,0,0});
-        alternateExactDraw(-1.57079637f,1.f,1.f,{0x06,0x06,0x06,0x06,0,0,0,0});
+        alternateExactDraw(1.57079637f,1.f,1.f,{0x07,0x07,0x06,0x06,0,0,0,0});
+        alternateExactDraw(-1.57079637f,1.f,1.f,{0x06,0x06,0x07,0x07,0,0,0,0});
         // Synthetic reserved font archive: alternating 2-bit coverage resolved
         // to RGBA before bilinear filtering. 8x8 output gives exact fractions
         // 23*(2*x+1)/16; every tap remains within the original 24x24 footprint.

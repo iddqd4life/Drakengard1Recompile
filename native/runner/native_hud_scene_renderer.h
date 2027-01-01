@@ -15,6 +15,84 @@
 
 namespace drakengard {
 void* gpuProc(const char* name);
+// Translation of nativeSpriteMath's bounded scalar reducer and kernels.
+// This is ordinary float arithmetic, not an emulation of PS2 instructions.
+// Each operation is isolated and precise to prevent contraction/reassociation;
+// GPU/compiler implementations can still differ in their final rounding.
+inline constexpr std::string_view nativeSpriteMathGlsl=R"GLSL(
+float nbits(uint x) { return uintBitsToFloat(x); }
+float nnormal(float x) {
+    uint b=floatBitsToUint(x);
+    return (b&0x7f800000u)!=0u?x:uintBitsToFloat(b&0x80000000u);
+}
+float nadd(float a,float b) { precise float r=a+b; return nnormal(r); }
+float nsub(float a,float b) { precise float r=a-b; return nnormal(r); }
+float nmul(float a,float b) { precise float r=a*b; return nnormal(r); }
+float nneg(float a) { return uintBitsToFloat(floatBitsToUint(a)^0x80000000u); }
+float ncosKernel(float x,float y) {
+    uint a=floatBitsToUint(x)&0x7fffffffu;
+    if(a<=0x31ffffffu)return 1.0;
+    float z=nmul(x,x),p=nbits(0xad47d74eu);
+    p=nadd(nmul(z,p),nbits(0x310f74f5u)); p=nadd(nmul(z,p),nbits(0xb493f27bu));
+    p=nadd(nmul(z,p),nbits(0x37d00d00u)); p=nadd(nmul(z,p),nbits(0xbab60b60u));
+    p=nadd(nmul(z,p),nbits(0x3d2aaaaau));
+    float zp=nmul(z,p),t=nsub(nmul(z,zp),nmul(x,y)),h=nmul(z,0.5);
+    if(a<=0x3e999999u)return nsub(1.0,nsub(h,t));
+    float q=a>0x3f480000u?nbits(0x3e900000u):nbits(a-0x01000000u);
+    return nsub(nsub(1.0,q),nsub(nsub(h,q),t));
+}
+float nsinKernel(float x,float y,bool tail) {
+    uint a=floatBitsToUint(x)&0x7fffffffu;
+    if(a<=0x31ffffffu)return x;
+    float z=nmul(x,x),v=nmul(z,x),p=nbits(0x2f2ec9d2u);
+    p=nadd(nmul(z,p),nbits(0xb2d72f34u)); p=nadd(nmul(z,p),nbits(0x3638ef1au));
+    p=nadd(nmul(z,p),nbits(0xb9500d01u)); p=nadd(nmul(z,p),nbits(0x3c088889u));
+    float s1=nbits(0xbe2aaaaau);
+    if(!tail)return nadd(x,nmul(v,nadd(nmul(z,p),s1)));
+    return nsub(x,nsub(nsub(nmul(z,nsub(nmul(y,0.5),nmul(v,p))),y),nmul(v,s1)));
+}
+bool nsincos(float angle,out float s,out float c) {
+    uint bits=floatBitsToUint(angle),k=bits&0x7fffffffu; bool negative=(bits>>31u)!=0u;
+    if(k>0x43490f80u)return false;
+    float x=angle,y=0.0;int quadrant=0;
+    if(k>0x3f490fd8u) {
+        float p1=nbits(0x3fc90f80u),p1t=nbits(0x37354442u),p2=nbits(0x373543ffu),p2t=nbits(0x2e85a308u);
+        if(k<=0x4016cbe3u) {
+            float z=negative?nadd(angle,p1):nsub(angle,p1),d=p1t;
+            if((k&0xfffffff0u)==0x3fc90fd0u){z=negative?nadd(z,p2):nsub(z,p2);d=p2t;}
+            float y0=negative?nadd(z,d):nsub(z,d);
+            x=y0;y=negative?nadd(nsub(z,y0),d):nsub(nsub(z,y0),d);quadrant=negative?-1:1;
+        } else {
+            float a=nbits(k);int n=int(nadd(nmul(a,nbits(0x3f22f984u)),0.5));
+            float nf=float(n),z=nsub(a,nmul(nf,p1)),w=nmul(nf,p1t),y0=nsub(z,w);
+            int loss=int(k>>23u)-int((floatBitsToUint(y0)>>23u)&255u);
+            uint tableValue=0u;
+            switch(n){
+              case 1:tableValue=0x3fc90f00u;break;case 2:tableValue=0x40490f00u;break;case 3:tableValue=0x4096cb00u;break;
+              case 4:tableValue=0x40c90f00u;break;case 5:tableValue=0x40fb5300u;break;case 6:tableValue=0x4116cb00u;break;
+              case 7:tableValue=0x412fed00u;break;case 8:tableValue=0x41490f00u;break;case 9:tableValue=0x41623100u;break;
+              case 10:tableValue=0x417b5300u;break;case 11:tableValue=0x418a3a00u;break;case 12:tableValue=0x4196cb00u;break;
+              case 13:tableValue=0x41a35c00u;break;case 14:tableValue=0x41afed00u;break;case 15:tableValue=0x41bc7e00u;break;
+              case 16:tableValue=0x41c90f00u;break;case 17:tableValue=0x41d5a000u;break;case 18:tableValue=0x41e23100u;break;
+              case 19:tableValue=0x41eec200u;break;case 20:tableValue=0x41fb5300u;break;case 21:tableValue=0x4203f200u;break;
+              case 22:tableValue=0x420a3a00u;break;case 23:tableValue=0x42108300u;break;case 24:tableValue=0x4216cb00u;break;
+              case 25:tableValue=0x421d1400u;break;case 26:tableValue=0x42235c00u;break;case 27:tableValue=0x4229a500u;break;
+              case 28:tableValue=0x422fed00u;break;case 29:tableValue=0x42363600u;break;case 30:tableValue=0x423c7e00u;break;
+              case 31:tableValue=0x4242c700u;break;default:break;
+            }
+            if((n>=32||(k&0xffffff00u)==tableValue)&&loss>=9) {
+                float t=z;w=nmul(nf,p2);z=nsub(z,w);w=nsub(nmul(nf,p2t),nsub(nsub(t,z),w));y0=nsub(z,w);
+                loss=int(k>>23u)-int((floatBitsToUint(y0)>>23u)&255u);
+                if(loss>=26){float q=z;w=nmul(nf,nbits(0x2e85a300u));z=nsub(z,w);w=nsub(nmul(nf,nbits(0x248d3131u)),nsub(nsub(q,z),w));y0=nsub(z,w);}
+            }
+            float y1=nsub(nsub(z,y0),w);x=negative?nneg(y0):y0;y=negative?nneg(y1):y1;quadrant=negative?-n:n;
+        }
+    }
+    bool tail=k>0x3f490fd8u;s=nsinKernel(x,y,tail);c=ncosKernel(x,y);
+    switch(uint(quadrant)&3u){case 0u:break;case 1u:{float t=c;c=nneg(s);s=t;break;}case 2u:s=nneg(s);c=nneg(c);break;default:{float t=c;c=s;s=nneg(t);break;}}
+    return true;
+}
+)GLSL";
 struct NativeHudSceneDrawResult {
     size_t drawn{}, diagnosticDepth{}, failed{};
     bool complete{}; // only coverage of submitted rectangles, not full HUD fidelity
@@ -22,6 +100,49 @@ struct NativeHudSceneDrawResult {
     size_t diagnosticTitleLinear{}; // title-only raw palette interpolation, not exact GS parity
     size_t diagnosticGlyphLinear{}; // 4-bit interpolation arithmetic still needs live parity
 };
+// Shared production shader source. The isolated WGL test compiles this exact
+// source and captures gl_Position; it does not carry a second math shader.
+inline std::string nativeHudSceneVertexShaderSource(){
+    std::string shader(nativeHudRectVertex);
+    const auto main=shader.find("void main()");
+    if(main==std::string::npos)throw std::runtime_error("HUD vertex shader main missing");
+    shader.insert(main,"out vec2 nativeHudCornerPosition;\nuniform vec4 uAlternateAnchorScale;\nuniform vec4 uAlternateMode;\nuniform vec4 uExactX;\nuniform vec4 uExactY;\n"+std::string(nativeHudAlternatePositionGlsl)+std::string(nativeSpriteMathGlsl)+R"GLSL(
+// Exact authored sprite corner sequence. Inputs are admitted as bounded
+// integral pixels on the CPU; all corner arithmetic is performed here.
+vec2 nativeSpriteExactPosition(vec2 corner) {
+    int x=int(uDestination.x),y=int(uDestination.y);
+    int w=int(uDestination.z),h=int(uDestination.w);
+    bool alternate=uAlternateMode.x!=0.0;
+    int ox=alternate?int(uAlternateAnchorScale.x):-w/2;
+    int oy=alternate?int(uAlternateAnchorScale.y):-h/2;
+    float sx=alternate?uAlternateAnchorScale.z:uTransform.z;
+    float sy=alternate?uAlternateAnchorScale.w:uTransform.z;
+    bool rotate=!alternate||uAlternateMode.z!=0.0;
+    float angle=alternate?uAlternateMode.y:uTransform.y;
+    precise float pxOffset=float(ox+(corner.x!=0.0?w:0))*sx;
+    precise float pyOffset=float(oy+(corner.y!=0.0?h:0))*sy;
+    precise float pxValue=float(x)+pxOffset;
+    precise float pyValue=float(y)+pyOffset;
+    int px=int(pxValue),py=int(pyValue);
+    if(!rotate)return vec2(float(px),float(py));
+    precise float s,c;
+    if(!nsincos(angle,s,c))return vec2(float(px),float(py));
+    precise float dx=float(px-x),dy=float(py-y);
+    precise float xx=c*dx,xy=s*dy,yx=(-s)*dx,yy=c*dy;
+    precise float xsum=xx+xy,ysum=yx+yy;
+    precise float xrot=xsum+float(x),yrot=ysum+float(y);
+    int rx=int(xrot),ry=int(yrot);
+    return vec2(float(rx),float(ry));
+}
+)GLSL");
+    const auto oldTransform=shader.find("if (uTransform.x != 0.0)");
+    if(oldTransform==std::string::npos)throw std::runtime_error("HUD vertex transform missing");
+    shader.replace(oldTransform,std::string("if (uTransform.x != 0.0)").size(),"if (uTransform.x != 0.0 && uAlternateMode.w==0.0)");
+    const auto position=shader.find("    gl_Position=");
+    if(position==std::string::npos)throw std::runtime_error("HUD vertex shader position missing");
+    shader.insert(position,"    if(uAlternateMode.w>1.0) pos=nativeSpriteExactPosition(corner);\n    else if(uAlternateMode.w!=0.0) pos=vec2(uExactX[gl_VertexID],uExactY[gl_VertexID]);\n    else if(uAlternateMode.x!=0.0) pos=nativeHudAlternatePosition(uDestination,uAlternateAnchorScale.xy,uAlternateAnchorScale.zw,uAlternateMode.y,uAlternateMode.z!=0.0,corner);\n    nativeHudCornerPosition=pos;\n");
+    return shader;
+}
 // GL-context-bound native HUD consumer. Caller clears the external shared
 // color framebuffer once, renders opaque terrain/actors, then invokes HUD.
 // This pass does not clear or use guest packets/GS memory. Shutdown on same
@@ -75,46 +196,7 @@ class NativeHudSceneRenderer {
         if(!ok){char log[4096]{};a.GetShaderInfoLog(shader,sizeof(log),nullptr,log);a.DeleteShader(shader);throw std::runtime_error(log);}return shader;
     }
     static std::string sceneVertexShader(){
-        std::string shader(nativeHudRectVertex);
-        const auto main=shader.find("void main()");
-        if(main==std::string::npos)throw std::runtime_error("HUD vertex shader main missing");
-        shader.insert(main,"uniform vec4 uAlternateAnchorScale;\nuniform vec4 uAlternateMode;\nuniform vec4 uExactX;\nuniform vec4 uExactY;\n"+std::string(nativeHudAlternatePositionGlsl)+R"GLSL(
-// Exact authored sprite corner sequence. Inputs are admitted as bounded
-// integral pixels on the CPU; all corner arithmetic is performed here.
-// GLSL sin/cos are implementation approximations; hardware parity is not
-// established for rotated sprites and must be checked on the target GPU.
-vec2 nativeSpriteExactPosition(vec2 corner) {
-    int x=int(uDestination.x),y=int(uDestination.y);
-    int w=int(uDestination.z),h=int(uDestination.w);
-    bool alternate=uAlternateMode.x!=0.0;
-    int ox=alternate?int(uAlternateAnchorScale.x):-w/2;
-    int oy=alternate?int(uAlternateAnchorScale.y):-h/2;
-    float sx=alternate?uAlternateAnchorScale.z:uTransform.z;
-    float sy=alternate?uAlternateAnchorScale.w:uTransform.z;
-    bool rotate=!alternate||uAlternateMode.z!=0.0;
-    float angle=alternate?uAlternateMode.y:uTransform.y;
-    precise float pxOffset=float(ox+(corner.x!=0.0?w:0))*sx;
-    precise float pyOffset=float(oy+(corner.y!=0.0?h:0))*sy;
-    precise float pxValue=float(x)+pxOffset;
-    precise float pyValue=float(y)+pyOffset;
-    int px=int(pxValue),py=int(pyValue);
-    if(!rotate)return vec2(float(px),float(py));
-    precise float c=cos(angle),s=sin(angle);
-    precise float dx=float(px-x),dy=float(py-y);
-    precise float xx=c*dx,xy=s*dy,yx=(-s)*dx,yy=c*dy;
-    precise float xsum=xx+xy,ysum=yx+yy;
-    precise float xrot=xsum+float(x),yrot=ysum+float(y);
-    int rx=int(xrot),ry=int(yrot);
-    return vec2(float(rx),float(ry));
-}
-)GLSL");
-        const auto oldTransform=shader.find("if (uTransform.x != 0.0)");
-        if(oldTransform==std::string::npos)throw std::runtime_error("HUD vertex transform missing");
-        shader.replace(oldTransform,std::string("if (uTransform.x != 0.0)").size(),"if (uTransform.x != 0.0 && uAlternateMode.w==0.0)");
-        const auto position=shader.find("    gl_Position=");
-        if(position==std::string::npos)throw std::runtime_error("HUD vertex shader position missing");
-        shader.insert(position,"    if(uAlternateMode.w>1.0) pos=nativeSpriteExactPosition(corner);\n    else if(uAlternateMode.w!=0.0) pos=vec2(uExactX[gl_VertexID],uExactY[gl_VertexID]);\n    else if(uAlternateMode.x!=0.0) pos=nativeHudAlternatePosition(uDestination,uAlternateAnchorScale.xy,uAlternateAnchorScale.zw,uAlternateMode.y,uAlternateMode.z!=0.0,corner);\n");
-        return shader;
+        return nativeHudSceneVertexShaderSource();
     }
     static std::string sceneFragmentShader(){
         std::string shader(nativeHudRectFragment());
