@@ -15,6 +15,8 @@ EXACT_NATIVE_COMPONENT_READMES = {
     "native/field_gradient_gpu/README.md",
     "native/hud_pips_gpu/README.md",
     "native/render_commands/README.md",
+    "native/gradient_engine_bridge/README.md",
+    "native/frame_resource_lifetime/README.md",
 }
 EXACT_CONFIG_FILES = {"config/profile.json", "config/Drakengard.ini",
                       "config/Bindings.default_keyboard.ini", "config/Bindings.default_gamepad.ini"}

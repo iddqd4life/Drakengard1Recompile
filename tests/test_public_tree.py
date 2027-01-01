@@ -50,6 +50,8 @@ class SourceOnlyPublicTree(unittest.TestCase):
             "native/field_gradient_gpu/README.md",
             "native/hud_pips_gpu/README.md",
             "native/render_commands/README.md",
+            "native/gradient_engine_bridge/README.md",
+            "native/frame_resource_lifetime/README.md",
         })
         for name in EXACT_NATIVE_COMPONENT_READMES:
             with self.subTest(name=name):
@@ -57,9 +59,27 @@ class SourceOnlyPublicTree(unittest.TestCase):
         for name in ("native/field_gradient_gpu/OTHER.md",
                      "native/hud_pips_gpu/docs/README.md",
                      "native/render_commands_extra/README.md",
+                     "native/gradient_engine_bridge/notes.md",
+                     "native/gradient_engine_bridge/docs/README.md",
+                     "native/frame_resource_lifetime/other.md",
+                     "native/frame_resource_lifetime/docs/README.md",
                      "native/other_component/README.md"):
             with self.subTest(name=name):
                 self.assertFalse(allowed_path(name))
+        for name in ("native/gradient_engine_bridge/CMakeLists.txt",
+                     "native/gradient_engine_bridge/engine_state_extraction.cpp",
+                     "native/gradient_engine_bridge/engine_state_extraction.h",
+                      "native/gradient_engine_bridge/engine_state_extraction_tests.cpp",
+                      "native/gradient_engine_bridge/engine_extract_gpu_tests.cpp"):
+            with self.subTest(name=name):
+                self.assertTrue(allowed_path(name))
+        for name in ("native/frame_resource_lifetime/CMakeLists.txt",
+                     "native/frame_resource_lifetime/frame_resource_lifetime.h",
+                     "native/frame_resource_lifetime/tests.cpp",
+                     "native/frame_resource_lifetime/gpu_integration_test.cpp",
+                     "native/frame_resource_lifetime/hud_ssbo_vertical_test.cpp"):
+            with self.subTest(name=name):
+                self.assertTrue(allowed_path(name))
         for name in ("native/config/OtherConfig.h.in", "native/config/DefaultConfigText.in",
                      "native/other.in"):
             with self.subTest(name=name):
