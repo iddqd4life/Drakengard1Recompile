@@ -7,7 +7,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from check_public_tree import allowed_path, content_errors, REVIEWED_IMAGES
+from check_public_tree import (
+    allowed_path, content_errors, REVIEWED_GRAPHIFY_ARTIFACTS, REVIEWED_IMAGES,
+)
 
 
 class SourceOnlyPublicTree(unittest.TestCase):
@@ -23,7 +25,8 @@ class SourceOnlyPublicTree(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertTrue(allowed_path(name))
         for name in (".agents/skills/other/SKILL.md", ".agents/skills/graphify/other.md",
-                     "graphify-out/GRAPH_REPORT.md", "graphify-out/graph.json",
+                     "graphify-out/other.json", "graphify-out/graph.html",
+                     "graphify-out/nested/graph.json", "graphify-out/.graphify_build.json.bak",
                      "native/../graphify-out/report.txt"):
             with self.subTest(name=name):
                 self.assertFalse(allowed_path(name))
@@ -35,6 +38,13 @@ class SourceOnlyPublicTree(unittest.TestCase):
         self.assertFalse(allowed_path("config/other.json"))
         self.assertFalse(allowed_path("config/launcher.ini"))
         self.assertTrue(allowed_path("native/config/DefaultConfigText.h.in"))
+        self.assertTrue(allowed_path("native/tools/native_terrain/native_terrain.cpp"))
+        self.assertTrue(allowed_path("native/tools/native_terrain/README.md"))
+        self.assertTrue(allowed_path("native/tools/native_field_replay/README.md"))
+        self.assertFalse(allowed_path("tools/native_terrain/native_terrain.cpp"))
+        self.assertFalse(allowed_path("native/tools/native_model/README.md"))
+        self.assertTrue(allowed_path("native/tools/native_terrain/test_native_terrain_variants.cpp"))
+        self.assertTrue(allowed_path("tests/test_native_terrain_variants.cpp"))
         for name in ("native/config/OtherConfig.h.in", "native/config/DefaultConfigText.in",
                      "native/other.in"):
             with self.subTest(name=name):
@@ -60,6 +70,49 @@ class SourceOnlyPublicTree(unittest.TestCase):
         with patch.dict(REVIEWED_IMAGES, {name: hashlib.sha256(data).hexdigest()}):
             self.assertEqual(content_errors(name, data), [])
             self.assertTrue(content_errors(name, data + b"altered"))
+
+    def test_only_four_exact_graphify_artifact_paths_are_allowed(self):
+        expected = {
+            "graphify-out/.graphify_build.json",
+            "graphify-out/.graphify_labels.json",
+            "graphify-out/GRAPH_REPORT.md",
+            "graphify-out/graph.json",
+        }
+        self.assertEqual(set(REVIEWED_GRAPHIFY_ARTIFACTS), expected)
+        for name in expected:
+            with self.subTest(name=name):
+                self.assertTrue(allowed_path(name))
+        for name in ("graphify-out/graph.html", "graphify-out/other.json",
+                     "graphify-out/../private/save.dat", "graphify-out/cache/item.json",
+                     "generated/graphify-out/graph.json", "work/graphify-out/graph.json"):
+            with self.subTest(name=name):
+                self.assertFalse(allowed_path(name))
+
+    def test_graphify_artifacts_require_the_exact_reviewed_bytes(self):
+        data = b"x" * (256 * 1024 + 1)
+        for name in REVIEWED_GRAPHIFY_ARTIFACTS:
+            with self.subTest(name=name):
+                with patch.dict(REVIEWED_GRAPHIFY_ARTIFACTS,
+                                {name: hashlib.sha256(data).hexdigest()}):
+                    self.assertEqual(content_errors(name, data), [])
+                    self.assertEqual(
+                        content_errors(name, data + b"changed"),
+                        [f"Reviewed Graphify artifact content changed: {name}"],
+                    )
+
+    def test_graphify_artifact_hashes_do_not_normalize_line_endings(self):
+        name = "graphify-out/GRAPH_REPORT.md"
+        lf_data = b"reviewed line one\nreviewed line two\n"
+        crlf_data = lf_data.replace(b"\n", b"\r\n")
+        with patch.dict(
+            REVIEWED_GRAPHIFY_ARTIFACTS,
+            {name: hashlib.sha256(lf_data).hexdigest()},
+        ):
+            self.assertEqual(content_errors(name, lf_data), [])
+            self.assertEqual(
+                content_errors(name, crlf_data),
+                [f"Reviewed Graphify artifact content changed: {name}"],
+            )
 
 
 if __name__ == "__main__":
