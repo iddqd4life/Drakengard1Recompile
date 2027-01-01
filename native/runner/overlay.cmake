@@ -109,6 +109,22 @@ function(drakengard_configure_runner)
         "${REPO_ROOT}/native/runner/game_input.cpp"
         "${REPO_ROOT}/native/runner/pad_control_file.cpp"
         "${REPO_ROOT}/native/runner/host_arrow_input.cpp" ${guest_sources})
+    if(DRAKENGARD_NATIVE_MODEL)
+        # Reuse the standalone GPU gradient component in the native field pass.
+        # Keep the semantic command contract header-only and independent of the
+        # runner/runtime; GL entry points are resolved through the live context.
+        add_library(drakengard_render_commands_contract INTERFACE)
+        target_include_directories(drakengard_render_commands_contract INTERFACE
+            "${REPO_ROOT}/native/render_commands" "${REPO_ROOT}/native")
+        target_compile_features(drakengard_render_commands_contract INTERFACE cxx_std_20)
+        add_library(field_gradient_gpu STATIC
+            "${REPO_ROOT}/native/field_gradient_gpu/field_gradient_gpu.cpp")
+        target_include_directories(field_gradient_gpu PUBLIC
+            "${REPO_ROOT}/native/field_gradient_gpu")
+        target_compile_features(field_gradient_gpu PUBLIC cxx_std_20)
+        target_link_libraries(field_gradient_gpu PUBLIC drakengard_render_commands_contract)
+        target_link_libraries(ps2_runtime PUBLIC field_gradient_gpu)
+    endif()
     # Keep raylib declarations out of the WinAPI input/control unity units.
     set_source_files_properties("${REPO_ROOT}/native/runner/host_pad_input.cpp"
         "${REPO_ROOT}/native/runner/host_audio_output.cpp"

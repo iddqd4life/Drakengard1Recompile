@@ -11,12 +11,23 @@ struct NativeFieldGradientSceneFrame {
     bool enabled{};
     NativeFieldGradientInput input{}; // actual semantic words, no guest pointers
 };
+// Keep the capture domain identical to buildNativeFieldGradient without
+// generating its 40 quads or performing any graphics preparation on the CPU.
+inline bool validNativeFieldGradientInput(const NativeFieldGradientInput& input) noexcept {
+    if(input.yBegin < -1024 || input.yBegin > 1024 ||
+       input.yEnd < -1024 || input.yEnd > 1024 ||
+       input.yEnd <= input.yBegin ||
+       int64_t(input.yEnd)-int64_t(input.yBegin) < 4)return false;
+    for(size_t i=0;i<input.upper.size();++i)
+        if(input.upper[i] < -4096 || input.upper[i] > 4096 ||
+           input.lower[i] < -4096 || input.lower[i] > 4096)return false;
+    return true;
+}
 inline bool validNativeFieldGradientSceneFrame(const NativeFieldGradientSceneFrame& frame) noexcept {
     if(!frame.frameId)return false;
     if(!frame.enabled)return frame.input.upper==std::array<int32_t,4>{}&&frame.input.lower==std::array<int32_t,4>{}&&
                              !frame.input.yBegin&&!frame.input.yEnd;
-    NativeFieldGradientQuads quads;
-    return buildNativeFieldGradient(frame.input,quads);
+    return validNativeFieldGradientInput(frame.input);
 }
 struct NativeFieldGradientSceneStats {uint32_t gates{},attempted{},captured{},rejected{},foreign{};bool enabled{},published{};};
 class NativeFieldGradientSceneCollector {

@@ -590,14 +590,15 @@ inline bool drawFieldSnapshot(State& pass,const NativeFieldSnapshot& f,NativeTer
         if(following)std::fprintf(stderr,"[native-blur-ordered-pair-draw] frame=%llu slot=151 first=%08x,%08x second=%08x,%08x completed=2\n",(unsigned long long)following->frameId,blur->rgbaFirst,blur->rgbaSecond,following->input.rgbaFirst,following->input.rgbaSecond);
         return true;
     };
-    const auto drawGradientEffect=[&](bool strict){
+    const auto drawGradientEffect=[&]{
         NativeFieldPhaseProfile::Scope measure(timing,NativeFieldPhaseProfile::Feedback);
         pass.gradientSubmitted=pass.gradientDiagnostic=false;
         if(!gradient)return true;
         std::string error;const auto gr=pass.gradientRenderer.draw(*gradient,pass.framebuffer,kTargetWidth,kTargetHeight,&error);
         pass.gradientSubmitted=gr.submitted;pass.gradientDiagnostic=gr.diagnostic;
-        if(!quiet)std::cerr<<"[native-gradient-pass] frame="<<gradient->frameId<<" enabled="<<gradient->enabled<<" quads="<<gr.quads<<" failed="<<gr.failed<<" diagnostic="<<gr.diagnostic<<" detail="<<error<<'\n';
-        return !strict||(!gr.failed&&(!gradient->enabled||gr.submitted));
+        const bool accepted=nativeFieldGradientDrawAccepted(gradient->enabled,gr);
+        if(!quiet||!accepted)std::cerr<<"[native-gradient-pass] frame="<<gradient->frameId<<" enabled="<<gradient->enabled<<" quads="<<gr.quads<<" failed="<<gr.failed<<" submitted="<<gr.submitted<<" diagnostic="<<gr.diagnostic<<" detail="<<(error.empty()&&!accepted?"gradient renderer rejected draw without detail":error)<<'\n';
+        return accepted;
     };
     if(hudOt){
         if(tr.failed||ar.failed||ar.drawn!=ar.expected){reportWorldCoverage("hud");return rejectHudOt("world draw failed before ordered HUD");}
@@ -649,9 +650,9 @@ inline bool drawFieldSnapshot(State& pass,const NativeFieldSnapshot& f,NativeTer
             if(!drawAllFeedback(*orderedHud.blurAt))return false;
         }else if(blur&&!quiet)std::cerr<<"[native-blur-pass] frame="<<blur->frameId<<" enabled=0\n";
         if(orderedHud.gradientAt){
-            if(!advanceHud(*orderedHud.gradientAt)||br.drawn+br.alphaRejected!=barQuads.size()||!drawGradientEffect(true))
+            if(!advanceHud(*orderedHud.gradientAt)||br.drawn+br.alphaRejected!=barQuads.size()||!drawGradientEffect())
                 return rejectHudOt("ordered pre-gradient coverage or gradient failed");
-        }else if(!drawGradientEffect(true))return rejectHudOt("disabled gradient input failed");
+        }else if(!drawGradientEffect())return rejectHudOt("disabled gradient input failed");
         if(pause){
             NativeHudSceneFrame pauseHud{pause->primary,pause->draws};size_t begin=0;
             while(begin<pauseHud.draws.size()){
@@ -689,7 +690,7 @@ inline bool drawFieldSnapshot(State& pass,const NativeFieldSnapshot& f,NativeTer
                 return rejectBlur("pre-effect world HUD coverage incomplete");
             if(!drawAllFeedback(preBlurPrefix))return false;
         }else if(blur&&!quiet)std::cerr<<"[native-blur-pass] frame="<<blur->frameId<<" enabled=0\n";
-        drawGradientEffect(false);
+        if(!drawGradientEffect())return false;
         if(activeBlur){
             lateHud=true;hudRange(f.hud->draws.size());if(!hr.failed&&hr.drawn!=f.hud->draws.size())++hr.failed;
         }else if(enemyBars&&!barRuns.empty()){

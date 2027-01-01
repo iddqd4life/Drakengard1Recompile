@@ -1,19 +1,21 @@
 #include "field_gradient_gpu.h"
 
-#include <windows.h>
-#include <GL/gl.h>
-
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace field_gradient_gpu {
 namespace {
+#if defined(_WIN32)
+#define FIELD_GRADIENT_GL_CALL __stdcall
+#else
+#define FIELD_GRADIENT_GL_CALL
+#endif
 using U = unsigned;
 using I = int;
-using F = float;
 using B = unsigned char;
 
 constexpr U VertexShaderType = 0x8B31;
@@ -33,41 +35,64 @@ constexpr U Dither = 0x0BD0;
 constexpr U FramebufferSrgb = 0x8DB9;
 constexpr U ColorLogicOp = 0x0BF2;
 constexpr U RasterizerDiscard = 0x8C89;
+constexpr U BlendSourceRgb = 0x80C9;
+constexpr U BlendDestinationRgb = 0x80C8;
+constexpr U BlendSourceAlpha = 0x80CB;
+constexpr U BlendDestinationAlpha = 0x80CA;
+constexpr U BlendEquationRgb = 0x8009;
+constexpr U BlendEquationAlpha = 0x883D;
+constexpr U FuncAdd = 0x8006;
+constexpr U Src1Alpha = 0x8589;
+constexpr U OneMinusSrc1Alpha = 0x88FB;
+constexpr U One = 1;
+constexpr U Zero = 0;
+constexpr U MaxDualSourceDrawBuffers = 0x88FC;
+constexpr U NoError = 0;
+constexpr U FramebufferComplete = 0x8CD5;
+constexpr U DrawBufferIndex = 0;
 constexpr U DepthWriteMask = 0x0B72;
 constexpr U ColorWriteMask = 0x0C23;
 constexpr U CurrentProgram = 0x8B8D;
 constexpr U VertexArrayBinding = 0x85B5;
 constexpr U ViewportState = 0x0BA2;
 
-using CreateShaderFn = U(APIENTRY*)(U);
-using ShaderSourceFn = void(APIENTRY*)(U, I, const char* const*, const I*);
-using CompileShaderFn = void(APIENTRY*)(U);
-using GetShaderivFn = void(APIENTRY*)(U, U, I*);
-using GetShaderInfoLogFn = void(APIENTRY*)(U, I, I*, char*);
-using DeleteShaderFn = void(APIENTRY*)(U);
-using CreateProgramFn = U(APIENTRY*)();
-using AttachShaderFn = void(APIENTRY*)(U, U);
-using LinkProgramFn = void(APIENTRY*)(U);
-using GetProgramivFn = void(APIENTRY*)(U, U, I*);
-using GetProgramInfoLogFn = void(APIENTRY*)(U, I, I*, char*);
-using DeleteProgramFn = void(APIENTRY*)(U);
-using UseProgramFn = void(APIENTRY*)(U);
-using GetUniformLocationFn = I(APIENTRY*)(U, const char*);
-using Uniform4ivFn = void(APIENTRY*)(I, I, const I*);
-using Uniform2iFn = void(APIENTRY*)(I, I, I);
-using GenVertexArraysFn = void(APIENTRY*)(I, U*);
-using BindVertexArrayFn = void(APIENTRY*)(U);
-using DeleteVertexArraysFn = void(APIENTRY*)(I, const U*);
-using DrawArraysFn = void(APIENTRY*)(U, I, I);
-using GetIntegervFn = void(APIENTRY*)(U, I*);
-using GetBooleanvFn = void(APIENTRY*)(U, B*);
-using IsEnabledFn = B(APIENTRY*)(U);
-using EnableFn = void(APIENTRY*)(U);
-using DisableFn = void(APIENTRY*)(U);
-using ViewportFn = void(APIENTRY*)(I, I, I, I);
-using BindFramebufferFn = void(APIENTRY*)(U, U);
-using DepthMaskFn = void(APIENTRY*)(B);
-using ColorMaskFn = void(APIENTRY*)(B, B, B, B);
+using CreateShaderFn = U(FIELD_GRADIENT_GL_CALL*)(U);
+using ShaderSourceFn = void(FIELD_GRADIENT_GL_CALL*)(U, I, const char* const*, const I*);
+using CompileShaderFn = void(FIELD_GRADIENT_GL_CALL*)(U);
+using GetShaderivFn = void(FIELD_GRADIENT_GL_CALL*)(U, U, I*);
+using GetShaderInfoLogFn = void(FIELD_GRADIENT_GL_CALL*)(U, I, I*, char*);
+using DeleteShaderFn = void(FIELD_GRADIENT_GL_CALL*)(U);
+using CreateProgramFn = U(FIELD_GRADIENT_GL_CALL*)();
+using AttachShaderFn = void(FIELD_GRADIENT_GL_CALL*)(U, U);
+using LinkProgramFn = void(FIELD_GRADIENT_GL_CALL*)(U);
+using GetProgramivFn = void(FIELD_GRADIENT_GL_CALL*)(U, U, I*);
+using GetProgramInfoLogFn = void(FIELD_GRADIENT_GL_CALL*)(U, I, I*, char*);
+using DeleteProgramFn = void(FIELD_GRADIENT_GL_CALL*)(U);
+using UseProgramFn = void(FIELD_GRADIENT_GL_CALL*)(U);
+using GetUniformLocationFn = I(FIELD_GRADIENT_GL_CALL*)(U, const char*);
+using Uniform4ivFn = void(FIELD_GRADIENT_GL_CALL*)(I, I, const I*);
+using Uniform2iFn = void(FIELD_GRADIENT_GL_CALL*)(I, I, I);
+using GenVertexArraysFn = void(FIELD_GRADIENT_GL_CALL*)(I, U*);
+using BindVertexArrayFn = void(FIELD_GRADIENT_GL_CALL*)(U);
+using DeleteVertexArraysFn = void(FIELD_GRADIENT_GL_CALL*)(I, const U*);
+using DrawArraysFn = void(FIELD_GRADIENT_GL_CALL*)(U, I, I);
+using GetIntegervFn = void(FIELD_GRADIENT_GL_CALL*)(U, I*);
+using GetIntegeriVFn = void(FIELD_GRADIENT_GL_CALL*)(U, U, I*);
+using GetBooleanvFn = void(FIELD_GRADIENT_GL_CALL*)(U, B*);
+using IsEnabledFn = B(FIELD_GRADIENT_GL_CALL*)(U);
+using EnableFn = void(FIELD_GRADIENT_GL_CALL*)(U);
+using DisableFn = void(FIELD_GRADIENT_GL_CALL*)(U);
+using IsEnablediFn = B(FIELD_GRADIENT_GL_CALL*)(U, U);
+using EnableiFn = void(FIELD_GRADIENT_GL_CALL*)(U, U);
+using DisableiFn = void(FIELD_GRADIENT_GL_CALL*)(U, U);
+using ViewportFn = void(FIELD_GRADIENT_GL_CALL*)(I, I, I, I);
+using BindFramebufferFn = void(FIELD_GRADIENT_GL_CALL*)(U, U);
+using CheckFramebufferStatusFn = U(FIELD_GRADIENT_GL_CALL*)(U);
+using DepthMaskFn = void(FIELD_GRADIENT_GL_CALL*)(B);
+using ColorMaskFn = void(FIELD_GRADIENT_GL_CALL*)(B, B, B, B);
+using BlendFuncSeparateiFn = void(FIELD_GRADIENT_GL_CALL*)(U, U, U, U, U);
+using BlendEquationSeparateiFn = void(FIELD_GRADIENT_GL_CALL*)(U, U, U);
+using GetErrorFn = U(FIELD_GRADIENT_GL_CALL*)();
 
 template<class T>
 T load(ProcLoader loader, const char* name) {
@@ -100,14 +125,22 @@ struct Api {
           deleteVertexArrays(load<DeleteVertexArraysFn>(loader, "glDeleteVertexArrays")),
           drawArrays(load<DrawArraysFn>(loader, "glDrawArrays")),
           getIntegerv(load<GetIntegervFn>(loader, "glGetIntegerv")),
+          getIntegeriV(load<GetIntegeriVFn>(loader, "glGetIntegeri_v")),
           getBooleanv(load<GetBooleanvFn>(loader, "glGetBooleanv")),
           isEnabled(load<IsEnabledFn>(loader, "glIsEnabled")),
           enable(load<EnableFn>(loader, "glEnable")),
           disable(load<DisableFn>(loader, "glDisable")),
+          isEnabledi(load<IsEnablediFn>(loader, "glIsEnabledi")),
+          enablei(load<EnableiFn>(loader, "glEnablei")),
+          disablei(load<DisableiFn>(loader, "glDisablei")),
           viewport(load<ViewportFn>(loader, "glViewport")),
           bindFramebuffer(load<BindFramebufferFn>(loader, "glBindFramebuffer")),
+          checkFramebufferStatus(load<CheckFramebufferStatusFn>(loader, "glCheckFramebufferStatus")),
           depthMask(load<DepthMaskFn>(loader, "glDepthMask")),
-          colorMask(load<ColorMaskFn>(loader, "glColorMask")) {}
+          colorMask(load<ColorMaskFn>(loader, "glColorMask")),
+          blendFuncSeparatei(load<BlendFuncSeparateiFn>(loader, "glBlendFuncSeparatei")),
+          blendEquationSeparatei(load<BlendEquationSeparateiFn>(loader, "glBlendEquationSeparatei")),
+          getError(load<GetErrorFn>(loader, "glGetError")) {}
 
     CreateShaderFn createShader;
     ShaderSourceFn shaderSource;
@@ -130,18 +163,26 @@ struct Api {
     DeleteVertexArraysFn deleteVertexArrays;
     DrawArraysFn drawArrays;
     GetIntegervFn getIntegerv;
+    GetIntegeriVFn getIntegeriV;
     GetBooleanvFn getBooleanv;
     IsEnabledFn isEnabled;
     EnableFn enable;
     DisableFn disable;
+    IsEnablediFn isEnabledi;
+    EnableiFn enablei;
+    DisableiFn disablei;
     ViewportFn viewport;
     BindFramebufferFn bindFramebuffer;
+    CheckFramebufferStatusFn checkFramebufferStatus;
     DepthMaskFn depthMask;
     ColorMaskFn colorMask;
+    BlendFuncSeparateiFn blendFuncSeparatei;
+    BlendEquationSeparateiFn blendEquationSeparatei;
+    GetErrorFn getError;
 };
 
-constexpr std::array<U, 8> ToggledCapabilities{
-    Blend, DepthTest, CullFace, ScissorTest, Dither, FramebufferSrgb, ColorLogicOp,
+constexpr std::array<U, 7> ToggledCapabilities{
+    DepthTest, CullFace, ScissorTest, Dither, FramebufferSrgb, ColorLogicOp,
     RasterizerDiscard};
 
 struct SavedState {
@@ -150,6 +191,13 @@ struct SavedState {
         gl.getIntegerv(CurrentProgram, &program);
         gl.getIntegerv(VertexArrayBinding, &vao);
         gl.getIntegerv(ViewportState, viewport.data());
+        blendEnabled = gl.isEnabledi(Blend, DrawBufferIndex);
+        gl.getIntegeriV(BlendSourceRgb, DrawBufferIndex, &blendSourceRgb);
+        gl.getIntegeriV(BlendDestinationRgb, DrawBufferIndex, &blendDestinationRgb);
+        gl.getIntegeriV(BlendSourceAlpha, DrawBufferIndex, &blendSourceAlpha);
+        gl.getIntegeriV(BlendDestinationAlpha, DrawBufferIndex, &blendDestinationAlpha);
+        gl.getIntegeriV(BlendEquationRgb, DrawBufferIndex, &blendEquationRgb);
+        gl.getIntegeriV(BlendEquationAlpha, DrawBufferIndex, &blendEquationAlpha);
         gl.getBooleanv(DepthWriteMask, &depthWrite);
         gl.getBooleanv(ColorWriteMask, colorWrite.data());
         for (size_t i = 0; i < capabilities.size(); ++i)
@@ -157,6 +205,13 @@ struct SavedState {
     }
 
     ~SavedState() {
+        gl.blendEquationSeparatei(DrawBufferIndex, static_cast<U>(blendEquationRgb),
+                                  static_cast<U>(blendEquationAlpha));
+        gl.blendFuncSeparatei(DrawBufferIndex, static_cast<U>(blendSourceRgb),
+                              static_cast<U>(blendDestinationRgb),
+                              static_cast<U>(blendSourceAlpha),
+                              static_cast<U>(blendDestinationAlpha));
+        (blendEnabled ? gl.enablei : gl.disablei)(Blend, DrawBufferIndex);
         gl.depthMask(depthWrite);
         gl.colorMask(colorWrite[0], colorWrite[1], colorWrite[2], colorWrite[3]);
         for (size_t i = 0; i < capabilities.size(); ++i)
@@ -172,9 +227,16 @@ struct SavedState {
     I program{};
     I vao{};
     std::array<I, 4> viewport{};
+    I blendSourceRgb{};
+    I blendDestinationRgb{};
+    I blendSourceAlpha{};
+    I blendDestinationAlpha{};
+    I blendEquationRgb{};
+    I blendEquationAlpha{};
     B depthWrite{};
     std::array<B, 4> colorWrite{};
     std::array<B, ToggledCapabilities.size()> capabilities{};
+    B blendEnabled{};
 };
 
 constexpr char VertexShader[] = R"GLSL(#version 430 core
@@ -201,8 +263,11 @@ void main() {
 constexpr char FragmentShader[] = R"GLSL(#version 430 core
 noperspective in vec4 vColor;
 layout(location = 0) out vec4 color;
+layout(location = 0, index = 1) out vec4 blendFactor;
 void main() {
-    color = floor(clamp(vColor, 0.0, 255.0)) / 255.0;
+    vec4 raw = floor(clamp(vColor, 0.0, 255.0));
+    color = raw / 255.0;
+    blendFactor = vec4(0.0, 0.0, 0.0, raw.a / 128.0);
 }
 )GLSL";
 
@@ -235,6 +300,27 @@ bool valid(const render_commands::GradientCommand& input) {
             return false;
     }
     return true;
+}
+
+std::vector<U> collectGlErrors(Api& gl) {
+    std::vector<U> errors;
+    constexpr size_t MaxErrors = 16;
+    for (size_t i = 0; i < MaxErrors; ++i) {
+        const U error = gl.getError();
+        if (error == NoError) break;
+        errors.push_back(error);
+    }
+    return errors;
+}
+
+std::string formatGlErrors(const char* stage, const std::vector<U>& errors) {
+    std::string message = stage;
+    for (U error : errors) {
+        char formatted[24]{};
+        std::snprintf(formatted, sizeof(formatted), " 0x%04X", error);
+        message += formatted;
+    }
+    return message;
 }
 } // namespace
 
@@ -307,23 +393,66 @@ Renderer::~Renderer() {
 DrawResult Renderer::draw(const render_commands::GradientCommand& input,
                           std::uint32_t framebuffer,
                           std::int32_t width,
-                          std::int32_t height) {
+                          std::int32_t height,
+                          CompositeMode mode) {
     if (!impl_) return {false, "renderer has been shut down"};
     if (!valid(input)) return {false, "semantic gradient input is outside supported synthetic bounds"};
     if (width <= 0 || height <= 0) return {false, "framebuffer viewport must be positive"};
+    if (mode != CompositeMode::Replace &&
+        mode != CompositeMode::GsAlpha128SeparateAlpha)
+        return {false, "unsupported gradient composite mode"};
+    if (mode == CompositeMode::GsAlpha128SeparateAlpha &&
+        (input.upperColor[3] < 0 || input.upperColor[3] > 128 ||
+         input.lowerColor[3] < 0 || input.lowerColor[3] > 128))
+        return {false, "GS alpha/128 mode requires endpoint alpha in [0, 128]"};
+    auto errors = collectGlErrors(impl_->gl);
+    if (!errors.empty())
+        return {false, formatGlErrors("pre-existing OpenGL errors consumed and reported:", errors)};
+    if (mode == CompositeMode::GsAlpha128SeparateAlpha) {
+        I maxDualSourceDrawBuffers{};
+        impl_->gl.getIntegerv(MaxDualSourceDrawBuffers, &maxDualSourceDrawBuffers);
+        errors = collectGlErrors(impl_->gl);
+        if (!errors.empty())
+            return {false, formatGlErrors("OpenGL errors during dual-source capability query:", errors)};
+        if (maxDualSourceDrawBuffers < 1)
+            return {false, "dual-source blending unavailable; refusing GS alpha/128 draw"};
+    }
+    U framebufferStatus{};
     try {
-        SavedState restore(impl_->gl);
-        impl_->gl.bindFramebuffer(DrawFramebuffer, framebuffer);
-        impl_->gl.viewport(0, 0, width, height);
-        impl_->gl.useProgram(impl_->program);
-        impl_->gl.bindVertexArray(impl_->vao);
-        for (U capability : ToggledCapabilities) impl_->gl.disable(capability);
-        impl_->gl.depthMask(0);
-        impl_->gl.colorMask(1, 1, 1, 1);
-        impl_->gl.uniform4iv(impl_->upperLocation, 1, input.upperColor.data());
-        impl_->gl.uniform4iv(impl_->lowerLocation, 1, input.lowerColor.data());
-        impl_->gl.uniform2i(impl_->yLocation, input.yBegin, input.yEnd);
-        impl_->gl.drawArrays(Triangles, 0, 240);
+        {
+            SavedState restore(impl_->gl);
+            impl_->gl.bindFramebuffer(DrawFramebuffer, framebuffer);
+            framebufferStatus = impl_->gl.checkFramebufferStatus(DrawFramebuffer);
+            if (framebufferStatus == FramebufferComplete) {
+                impl_->gl.viewport(0, 0, width, height);
+                impl_->gl.useProgram(impl_->program);
+                impl_->gl.bindVertexArray(impl_->vao);
+                for (U capability : ToggledCapabilities) impl_->gl.disable(capability);
+                if (mode == CompositeMode::GsAlpha128SeparateAlpha) {
+                    impl_->gl.enablei(Blend, DrawBufferIndex);
+                    impl_->gl.blendEquationSeparatei(DrawBufferIndex, FuncAdd, FuncAdd);
+                    impl_->gl.blendFuncSeparatei(DrawBufferIndex, Src1Alpha,
+                                                  OneMinusSrc1Alpha, One, Zero);
+                } else {
+                    impl_->gl.disablei(Blend, DrawBufferIndex);
+                }
+                impl_->gl.depthMask(0);
+                impl_->gl.colorMask(1, 1, 1, 1);
+                impl_->gl.uniform4iv(impl_->upperLocation, 1, input.upperColor.data());
+                impl_->gl.uniform4iv(impl_->lowerLocation, 1, input.lowerColor.data());
+                impl_->gl.uniform2i(impl_->yLocation, input.yBegin, input.yEnd);
+                impl_->gl.drawArrays(Triangles, 0, 240);
+            }
+        }
+        errors = collectGlErrors(impl_->gl);
+        if (!errors.empty())
+            return {false, formatGlErrors("OpenGL errors during gradient draw/state restore:", errors)};
+        if (framebufferStatus != FramebufferComplete) {
+            char status[48]{};
+            std::snprintf(status, sizeof(status), "caller framebuffer incomplete (status 0x%04X)",
+                          framebufferStatus);
+            return {false, status};
+        }
         return {true, {}};
     } catch (const std::exception& error) {
         return {false, error.what()};
@@ -340,3 +469,4 @@ void Renderer::shutdown() noexcept {
 }
 
 } // namespace field_gradient_gpu
+#undef FIELD_GRADIENT_GL_CALL
