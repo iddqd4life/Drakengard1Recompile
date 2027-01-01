@@ -11,6 +11,11 @@ EXACT_NATIVE_TOOL_DOCS = {
     "native/tools/native_field_replay/README.md",
     "native/tools/native_terrain/README.md",
 }
+EXACT_NATIVE_COMPONENT_READMES = {
+    "native/field_gradient_gpu/README.md",
+    "native/hud_pips_gpu/README.md",
+    "native/render_commands/README.md",
+}
 EXACT_CONFIG_FILES = {"config/profile.json", "config/Drakengard.ini",
                       "config/Bindings.default_keyboard.ini", "config/Bindings.default_gamepad.ini"}
 EXACT_NATIVE_FILES = {"native/config/DefaultConfigText.h.in"}
@@ -55,6 +60,7 @@ def allowed_path(name):
     return (name in REVIEWED_GRAPHIFY_ARTIFACTS
             or name in ROOT_FILES or name in EXACT_SOURCE_FILES or name in EXACT_CONFIG_FILES
             or name in EXACT_NATIVE_FILES or name in EXACT_NATIVE_TOOL_DOCS
+            or name in EXACT_NATIVE_COMPONENT_READMES
             or name in REVIEWED_IMAGES
             or (len(path.parts) > 1 and path.parts[0] in EXTENSIONS
                 and path.suffix in EXTENSIONS[path.parts[0]])

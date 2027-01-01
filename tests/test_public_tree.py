@@ -8,7 +8,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_public_tree import (
-    allowed_path, content_errors, REVIEWED_GRAPHIFY_ARTIFACTS, REVIEWED_IMAGES,
+    allowed_path, content_errors, EXACT_NATIVE_COMPONENT_READMES,
+    REVIEWED_GRAPHIFY_ARTIFACTS, REVIEWED_IMAGES,
 )
 
 
@@ -45,6 +46,20 @@ class SourceOnlyPublicTree(unittest.TestCase):
         self.assertFalse(allowed_path("native/tools/native_model/README.md"))
         self.assertTrue(allowed_path("native/tools/native_terrain/test_native_terrain_variants.cpp"))
         self.assertTrue(allowed_path("tests/test_native_terrain_variants.cpp"))
+        self.assertEqual(EXACT_NATIVE_COMPONENT_READMES, {
+            "native/field_gradient_gpu/README.md",
+            "native/hud_pips_gpu/README.md",
+            "native/render_commands/README.md",
+        })
+        for name in EXACT_NATIVE_COMPONENT_READMES:
+            with self.subTest(name=name):
+                self.assertTrue(allowed_path(name))
+        for name in ("native/field_gradient_gpu/OTHER.md",
+                     "native/hud_pips_gpu/docs/README.md",
+                     "native/render_commands_extra/README.md",
+                     "native/other_component/README.md"):
+            with self.subTest(name=name):
+                self.assertFalse(allowed_path(name))
         for name in ("native/config/OtherConfig.h.in", "native/config/DefaultConfigText.in",
                      "native/other.in"):
             with self.subTest(name=name):
