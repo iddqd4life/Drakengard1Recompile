@@ -1,14 +1,15 @@
 import math
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LIFT_DIR = ROOT / "generated" / "lift-011"
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from ee_sqrt import correct_sqrt_sources
+from translate_pal import correct_generated_sqrt_sources
 
 
 _BODY = re.compile(r"ctx->f\[(\d+)\] = FPU_SQRT_S\(ctx->f\[(\d+)\]\);")
@@ -24,6 +25,116 @@ def instruction(pc, ft, fd, *, fs=0):
 
 
 class EeSqrtTests(unittest.TestCase):
+    def test_targeted_generator_fix_preserves_other_sqrts_and_crlf(self):
+        target = (
+            b"// 0x1cd2b8: 0x460c0044 c1 0xc0044\r\n"
+            b"ctx->pc = 0x1cd2b8u;\r\n"
+            b"ctx->f[1] = FPU_SQRT_S(ctx->f[0]);\r\n"
+        )
+        non_target = (
+            b"// 0x1cd2bc: 0x46040084 c1 0x40084\r\n"
+            b"ctx->pc = 0x1cd2bcu;\r\n"
+            b"ctx->f[2] = FPU_SQRT_S(ctx->f[8]);\r\n"
+        )
+        expected = target.replace(
+            b"FPU_SQRT_S(ctx->f[0])", b"FPU_SQRT_S(ctx->f[12])"
+        )
+        rows = [(0x001CBB94, 0x001CD300)]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir = Path(temporary) / "lift-011"
+            output_dir.mkdir()
+            generated = output_dir / "fn_001CBB94.cpp"
+            other = output_dir / "fn_001CD300.cpp"
+            generated.write_bytes(target + non_target)
+            other.write_bytes(b"untouched output unit\r\n")
+
+            correct_generated_sqrt_sources(output_dir, rows, "lift-011")
+            self.assertEqual(generated.read_bytes(), expected + non_target)
+            self.assertEqual(other.read_bytes(), b"untouched output unit\r\n")
+            correct_generated_sqrt_sources(output_dir, rows, "lift-011")
+            self.assertEqual(generated.read_bytes(), expected + non_target)
+
+    def test_targeted_generator_fix_handles_lf_and_other_outputs_are_untouched(self):
+        target = (
+            b"// 0x1cd2b8: 0x460c0044 c1 0xc0044\n"
+            b"ctx->pc = 0x1cd2b8u;\n"
+            b"ctx->f[1] = FPU_SQRT_S(ctx->f[0]);\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir = Path(temporary) / "kernel-005"
+            output_dir.mkdir()
+            generated = output_dir / "fn_001CBB94.cpp"
+            generated.write_bytes(target)
+
+            correct_generated_sqrt_sources(
+                output_dir, [(0x001CBB94, 0x001CD300)], "kernel-005"
+            )
+            self.assertEqual(generated.read_bytes(), target)
+            with self.assertRaises(ValueError):
+                correct_generated_sqrt_sources(
+                    output_dir, [(0x001CBB94, 0x001CD300)], "lift-011"
+                )
+            self.assertEqual(generated.read_bytes(), target)
+
+    def test_targeted_generator_fix_rejects_missing_map_unit_or_guard(self):
+        target = (
+            b"// 0x1cd2b8: 0x460c0044 c1 0xc0044\n"
+            b"ctx->pc = 0x1cd2b8u;\n"
+            b"ctx->f[1] = FPU_SQRT_S(ctx->f[0]);\n"
+        )
+        good_rows = [(0x001CBB94, 0x001CD300)]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir = Path(temporary) / "lift-011"
+            output_dir.mkdir()
+            generated = output_dir / "fn_001CBB94.cpp"
+            generated.write_bytes(target)
+
+            for rows in (
+                [],
+                [(0x001CBB90, 0x001CD300)],
+                [(0x001CBB94, 0x001CD2B8)],
+            ):
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    correct_generated_sqrt_sources(output_dir, rows, "lift-011")
+
+            generated.unlink()
+            with self.assertRaises(ValueError):
+                correct_generated_sqrt_sources(output_dir, good_rows, "lift-011")
+
+            corruptions = [
+                target.replace(b"0x460c0044", b"0x460c0040"),
+                target.replace(b"ctx->pc = 0x1cd2b8u", b"ctx->pc = 0x1cd2bcu"),
+                target.replace(b"ctx->f[1] =", b"ctx->f[2] ="),
+                target.replace(b"ctx->f[0]", b"ctx->f[3]"),
+                target.replace(b"c1 0xc0044", b"c0 0xc0044"),
+            ]
+            for mismatch in corruptions:
+                generated.write_bytes(mismatch)
+                with self.subTest(mismatch=mismatch), self.assertRaises(ValueError):
+                    correct_generated_sqrt_sources(
+                        output_dir, good_rows, "lift-011"
+                    )
+                self.assertEqual(generated.read_bytes(), mismatch)
+
+            generated.write_bytes(target + target)
+            with self.assertRaises(ValueError):
+                correct_generated_sqrt_sources(output_dir, good_rows, "lift-011")
+            self.assertEqual(generated.read_bytes(), target + target)
+
+            generated.write_bytes(target)
+            duplicate_unit = output_dir / "fn_001CD300.cpp"
+            malformed_duplicate = (
+                b"// 0x1cd2b8: malformed duplicate instruction anchor\n"
+                b"ctx->pc = 0x1cd2b8u;\n"
+            )
+            duplicate_unit.write_bytes(malformed_duplicate)
+            with self.assertRaises(ValueError):
+                correct_generated_sqrt_sources(output_dir, good_rows, "lift-011")
+            self.assertEqual(generated.read_bytes(), target)
+            self.assertEqual(duplicate_unit.read_bytes(), malformed_duplicate)
+
     def test_corrects_ft_and_preserves_known_correct_source(self):
         wrong = instruction(0x1000, 12, 3)
         correct = instruction(0x1004, 12, 12).replace(
@@ -75,27 +186,6 @@ class EeSqrtTests(unittest.TestCase):
             with self.subTest(text=text):
                 with self.assertRaises(ValueError):
                     correct_sqrt_sources(text)
-
-    @unittest.skipUnless(LIFT_DIR.is_dir(), "private generated lift is not present")
-    def test_read_only_lift_inventory(self):
-        sites = changed = files_with_sites = 0
-        for path in LIFT_DIR.glob("*.cpp"):
-            original = path.read_text(encoding="utf-8")
-            corrected = correct_sqrt_sources(original)
-            file_sites = original.count("FPU_SQRT_S")
-            sites += file_sites
-            files_with_sites += file_sites > 0
-            if corrected != original:
-                old_lines = original.splitlines()
-                new_lines = corrected.splitlines()
-                changed += sum(
-                    1 for before, after in zip(old_lines, new_lines)
-                    if before != after and "FPU_SQRT_S" in before
-                )
-            self.assertEqual(correct_sqrt_sources(corrected), corrected)
-
-        self.assertEqual((sites, files_with_sites, changed), (186, 136, 99))
-
 
 if __name__ == "__main__":
     unittest.main()

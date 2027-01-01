@@ -62,6 +62,67 @@ def conf(img, mp, out, rows):
             stderr=subprocess.STDOUT,
             check=True,
         )
+    correct_generated_sqrt_sources(P("generated") / out, rows, out)
+
+
+_AERIAL_SQRT_PC = 0x001CD2B8
+_AERIAL_SQRT_FUNCTION = 0x001CBB94
+_AERIAL_SQRT = re.compile(
+    rb"(?m)^([ \t]*//[ \t]*0x1cd2b8:[ \t]*0x460c0044[ \t]+c1[ \t]+0xc0044\r?\n"
+    rb"[ \t]*ctx->pc = 0x1cd2b8u;\r?\n"
+    rb"[ \t]*ctx->f\[1\] = FPU_SQRT_S\(ctx->f\[)(0|12)(\]\);[ \t]*)(?=\r?$)",
+    re.IGNORECASE,
+)
+
+
+def correct_generated_sqrt_sources(output_dir, rows, output_name):
+    """Correct only the confirmed aerial SQRT.S in its expected lift output."""
+    if output_name != "lift-011":
+        return
+
+    output_dir = P(output_dir)
+    if output_dir.name != output_name:
+        raise ValueError("Aerial SQRT.S output directory does not match its lift name")
+
+    containing = [
+        (start, end)
+        for start, end in rows
+        if start <= _AERIAL_SQRT_PC < end
+    ]
+    if (
+        len(containing) != 1
+        or containing[0][0] != _AERIAL_SQRT_FUNCTION
+        or containing[0][1] <= _AERIAL_SQRT_PC
+    ):
+        raise ValueError("Aerial SQRT.S is missing from or moved in the expected function map")
+
+    if not output_dir.is_dir():
+        raise ValueError(f"Missing generated translation directory: {output_dir}")
+    all_units = sorted(output_dir.rglob("*.cpp"))
+    candidates = sorted(output_dir.rglob(f"fn_{_AERIAL_SQRT_FUNCTION:08X}*.cpp"))
+    if len(candidates) != 1:
+        raise ValueError("Expected exactly one generated aerial function unit")
+    instruction_pc = re.compile(rb"(?im)^[ \t]*//[ \t]*0x1cd2b8:")
+    context_pc = re.compile(
+        rb"(?im)^[ \t]*ctx->pc[ \t]*=[ \t]*0x1cd2b8u;"
+    )
+    instruction_count = sum(
+        len(instruction_pc.findall(unit.read_bytes())) for unit in all_units
+    )
+    context_count = sum(
+        len(context_pc.findall(unit.read_bytes())) for unit in all_units
+    )
+    if instruction_count != 1 or context_count != 1:
+        raise ValueError("Expected exactly one aerial SQRT.S PC guard in generated units")
+    source = candidates[0]
+    original = source.read_bytes()
+    matches = list(_AERIAL_SQRT.finditer(original))
+    if len(matches) != 1:
+        raise ValueError("Expected exactly one exact aerial SQRT.S emission")
+    match = matches[0]
+    if match.group(2) == b"12":
+        return
+    source.write_bytes(original[:match.start(2)] + b"12" + original[match.end(2):])
 
 
 _PROBE_FUNCTION = re.compile(r"\bfn_([^\s\"']*?)_")
