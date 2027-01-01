@@ -3,10 +3,13 @@ project(native_gradient_collector_tests LANGUAGES CXX)
 
 enable_testing()
 
-add_executable(native_gradient_collector_tests collector_tests.cpp)
+add_executable(native_gradient_collector_tests
+    collector_tests.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../gradient_engine_bridge/engine_state_extraction.cpp")
 target_compile_features(native_gradient_collector_tests PRIVATE cxx_std_20)
 target_include_directories(native_gradient_collector_tests PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../runner")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../runner"
+    "${CMAKE_CURRENT_SOURCE_DIR}/..")
 if(MINGW)
     target_link_options(native_gradient_collector_tests PRIVATE -static)
 endif()

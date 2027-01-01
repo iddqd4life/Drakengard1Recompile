@@ -110,6 +110,15 @@ function(drakengard_configure_runner)
         "${REPO_ROOT}/native/runner/pad_control_file.cpp"
         "${REPO_ROOT}/native/runner/host_arrow_input.cpp" ${guest_sources})
     if(DRAKENGARD_NATIVE_MODEL)
+        # The semantic collector calls the source-visible, read-only extractor
+        # at the existing capture boundary. Keep this TU out of unity builds.
+        target_sources(ps2EntryRunner PRIVATE
+            "${REPO_ROOT}/native/gradient_engine_bridge/engine_state_extraction.cpp")
+        target_include_directories(ps2EntryRunner PRIVATE "${REPO_ROOT}/native")
+        set_source_files_properties(
+            "${REPO_ROOT}/native/gradient_engine_bridge/engine_state_extraction.cpp"
+            TARGET_DIRECTORY ps2EntryRunner PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
         # Reuse the standalone GPU gradient component in the native field pass.
         # Keep the semantic command contract header-only and independent of the
         # runner/runtime; GL entry points are resolved through the live context.

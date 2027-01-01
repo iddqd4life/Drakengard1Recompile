@@ -1,5 +1,6 @@
 #pragma once
 #include "native_field_gradient.h"
+#include "gradient_engine_bridge/engine_state_extraction.h"
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -62,9 +63,13 @@ public:
             // Revalidate the live flag, not the static ELF initializer.
             if(stats_.rejected||stats_.gates!=1||!stats_.enabled||stats_.attempted!=1||enabled!=1||
                runtimeGp!=0x572c70u||caller!=0x19ffe4u||ram.size()<0x570554u||!(ram[0x570550]&4u))return reject();
-            NativeFieldGradientInput input;
-            if(!captureNativeFieldGradient(ram,pc,object,enabled,input)||
-               !validNativeFieldGradientSceneFrame({frame,true,input}))return reject();
+            render_commands::GradientCommand extracted{};
+            if(gradient_engine_state::extractGradient(
+                   {ram,pc,caller,object,enabled,runtimeGp},extracted)!=
+                   gradient_engine_state::ExtractionError::none)return reject();
+            const NativeFieldGradientInput input{
+                extracted.upperColor,extracted.lowerColor,extracted.yBegin,extracted.yEnd};
+            if(!validNativeFieldGradientSceneFrame({frame,true,input}))return reject();
             pending_=input;++stats_.captured;return true;
         }catch(...){return false;}
     }
