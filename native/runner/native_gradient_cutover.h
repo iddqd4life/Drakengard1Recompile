@@ -1,5 +1,5 @@
 #pragma once
-#include "native_field_gradient.h"
+#include "native_field_gradient_scene.h"
 #include "native_scene_mode.h"
 #include <cstdint>
 #include <cstdlib>
@@ -31,8 +31,9 @@ inline std::optional<NativeGradientRetirePlan> prepareNativeGradientRetirement(
         uint32_t object,uint32_t enabled,uint32_t gp) noexcept {
     if(!frame||pc!=0x269608u||caller!=0x19ffe4u||object!=0x486910u||
        enabled!=1||gp!=0x572c70u||ram.size()<0x570554u||!(ram[0x570550]&4u))return {};
-    NativeFieldGradientInput input;NativeFieldGradientQuads quads;
-    if(!captureNativeFieldGradient(ram,pc,object,enabled,input)||!buildNativeFieldGradient(input,quads))return {};
+    NativeFieldGradientInput input;
+    if(!captureNativeFieldGradient(ram,pc,object,enabled,input)||
+       !validNativeFieldGradientInput(input))return {};
     auto u32=[&](uint32_t a)noexcept{
         return uint32_t(ram[a])|uint32_t(ram[a+1])<<8|uint32_t(ram[a+2])<<16|uint32_t(ram[a+3])<<24;
     };
