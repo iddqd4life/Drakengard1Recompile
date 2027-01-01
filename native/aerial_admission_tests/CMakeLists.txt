@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(native_aerial_admission_tests LANGUAGES CXX)
+
+enable_testing()
+add_executable(native_aerial_admission_tests admission_tests.cpp)
+target_compile_features(native_aerial_admission_tests PRIVATE cxx_std_20)
+add_test(NAME native_aerial_admission_tests COMMAND native_aerial_admission_tests)

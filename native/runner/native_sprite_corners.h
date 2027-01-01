@@ -9,6 +9,14 @@ namespace drakengard {
 inline bool nativeSpriteExactCornersEnabled()noexcept {
  static const bool e=[] {const char* q=std::getenv("DRAKENGARD_NATIVE_SPRITE_EXACT_CORNERS");return q&&q[0]=='1'&&q[1]=='\0';}();return e;
 }
+// CPU-side admission only. Keep the same bounds and finite/range checks as
+// nativeSpriteExactCorners without evaluating any corners or trigonometry.
+inline bool nativeSpriteExactCornersAdmitted(int32_t x,int32_t y,int32_t w,int32_t h,int32_t ox,int32_t oy,float sx,float sy,float angle,bool rotate)noexcept {
+ if(w<=0||h<=0||w>65535||h>65535||std::abs(int64_t(x))>65535||std::abs(int64_t(y))>65535||std::abs(int64_t(ox))>65535||std::abs(int64_t(oy))>65535||!std::isfinite(sx)||!std::isfinite(sy)||std::abs(sx)>64.f||std::abs(sy)>64.f)return false;
+ if(!rotate)return true;
+ const uint32_t a=std::bit_cast<uint32_t>(angle)&0x7fffffffu;
+ return std::isfinite(angle)&&a<=0x43490f80u;
+}
 // Scalar graphics math from original 2F7448/2F7548, 2FB0C0/2FBA78 and
 // 2F9BE0 through 2F9E98. Normal finite UI angles through |x|<=201.061 are
 // covered; huge-angle reducer 2FB210 is deliberately not admitted yet.

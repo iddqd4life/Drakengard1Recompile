@@ -78,13 +78,42 @@ class NativeHudSceneRenderer {
         std::string shader(nativeHudRectVertex);
         const auto main=shader.find("void main()");
         if(main==std::string::npos)throw std::runtime_error("HUD vertex shader main missing");
-        shader.insert(main,"uniform vec4 uAlternateAnchorScale;\nuniform vec4 uAlternateMode;\nuniform vec4 uExactX;\nuniform vec4 uExactY;\n"+std::string(nativeHudAlternatePositionGlsl));
+        shader.insert(main,"uniform vec4 uAlternateAnchorScale;\nuniform vec4 uAlternateMode;\nuniform vec4 uExactX;\nuniform vec4 uExactY;\n"+std::string(nativeHudAlternatePositionGlsl)+R"GLSL(
+// Exact authored sprite corner sequence. Inputs are admitted as bounded
+// integral pixels on the CPU; all corner arithmetic is performed here.
+// GLSL sin/cos are implementation approximations; hardware parity is not
+// established for rotated sprites and must be checked on the target GPU.
+vec2 nativeSpriteExactPosition(vec2 corner) {
+    int x=int(uDestination.x),y=int(uDestination.y);
+    int w=int(uDestination.z),h=int(uDestination.w);
+    bool alternate=uAlternateMode.x!=0.0;
+    int ox=alternate?int(uAlternateAnchorScale.x):-w/2;
+    int oy=alternate?int(uAlternateAnchorScale.y):-h/2;
+    float sx=alternate?uAlternateAnchorScale.z:uTransform.z;
+    float sy=alternate?uAlternateAnchorScale.w:uTransform.z;
+    bool rotate=!alternate||uAlternateMode.z!=0.0;
+    float angle=alternate?uAlternateMode.y:uTransform.y;
+    precise float pxOffset=float(ox+(corner.x!=0.0?w:0))*sx;
+    precise float pyOffset=float(oy+(corner.y!=0.0?h:0))*sy;
+    precise float pxValue=float(x)+pxOffset;
+    precise float pyValue=float(y)+pyOffset;
+    int px=int(pxValue),py=int(pyValue);
+    if(!rotate)return vec2(float(px),float(py));
+    precise float c=cos(angle),s=sin(angle);
+    precise float dx=float(px-x),dy=float(py-y);
+    precise float xx=c*dx,xy=s*dy,yx=(-s)*dx,yy=c*dy;
+    precise float xsum=xx+xy,ysum=yx+yy;
+    precise float xrot=xsum+float(x),yrot=ysum+float(y);
+    int rx=int(xrot),ry=int(yrot);
+    return vec2(float(rx),float(ry));
+}
+)GLSL");
         const auto oldTransform=shader.find("if (uTransform.x != 0.0)");
         if(oldTransform==std::string::npos)throw std::runtime_error("HUD vertex transform missing");
         shader.replace(oldTransform,std::string("if (uTransform.x != 0.0)").size(),"if (uTransform.x != 0.0 && uAlternateMode.w==0.0)");
         const auto position=shader.find("    gl_Position=");
         if(position==std::string::npos)throw std::runtime_error("HUD vertex shader position missing");
-        shader.insert(position,"    if(uAlternateMode.w!=0.0) pos=vec2(uExactX[gl_VertexID],uExactY[gl_VertexID]);\n    else if(uAlternateMode.x!=0.0) pos=nativeHudAlternatePosition(uDestination,uAlternateAnchorScale.xy,uAlternateAnchorScale.zw,uAlternateMode.y,uAlternateMode.z!=0.0,corner);\n");
+        shader.insert(position,"    if(uAlternateMode.w>1.0) pos=nativeSpriteExactPosition(corner);\n    else if(uAlternateMode.w!=0.0) pos=vec2(uExactX[gl_VertexID],uExactY[gl_VertexID]);\n    else if(uAlternateMode.x!=0.0) pos=nativeHudAlternatePosition(uDestination,uAlternateAnchorScale.xy,uAlternateAnchorScale.zw,uAlternateMode.y,uAlternateMode.z!=0.0,corner);\n");
         return shader;
     }
     static std::string sceneFragmentShader(){
@@ -223,17 +252,16 @@ public:
                     a.Uniform4fv(destination_,1,d.rect.destination.data());a.Uniform4fv(source_,1,d.rect.source.data());a.Uniform4fv(color_,1,d.rect.rgbaScale.data());a.Uniform4fv(transform_,1,d.rect.transform.data());
                     const std::array<F,4> alternateAnchorScale{d.alternateAnchorOffset[0],d.alternateAnchorOffset[1],d.alternateScaleXY[0],d.alternateScaleXY[1]};
                     std::array<F,4> alternateMode{d.alternateQuad?1.f:0.f,d.alternateAngle,d.alternateRotate?1.f:0.f,0.f};std::optional<NativeSpriteCorners> exactCorners;
-                    if(pausePanel||pauseMarker){exactCorners=NativeSpriteCorners{d.pausePanelX,d.pausePanelY};a.Uniform4fv(exactX_,1,d.pausePanelX.data());a.Uniform4fv(exactY_,1,d.pausePanelY.data());alternateMode[3]=1.f;}
-                    else if(nativeSpriteExactCornersEnabled()&&(d.alternateQuad||d.rect.transform[0]!=0.f)){
+                    if(pausePanel){exactCorners=NativeSpriteCorners{d.pausePanelX,d.pausePanelY};a.Uniform4fv(exactX_,1,d.pausePanelX.data());a.Uniform4fv(exactY_,1,d.pausePanelY.data());alternateMode[3]=1.f;}
+                    else if(pauseMarker||(nativeSpriteExactCornersEnabled()&&(d.alternateQuad||d.rect.transform[0]!=0.f))){
                         const auto& dst=d.rect.destination;
                         const auto integral=[](float v){return std::isfinite(v)&&std::abs(v)<=65535.f&&std::trunc(v)==v;};
                         if(!std::all_of(dst.begin(),dst.end(),integral)||(d.alternateQuad&&(!integral(d.alternateAnchorOffset[0])||!integral(d.alternateAnchorOffset[1])))){++result.failed;report("Invalid authored integer sprite bounds");continue;}
                         const int32_t x=int32_t(dst[0]),y=int32_t(dst[1]),w=int32_t(dst[2]),h=int32_t(dst[3]);
                         const int32_t ox=d.alternateQuad?int32_t(d.alternateAnchorOffset[0]):-w/2,oy=d.alternateQuad?int32_t(d.alternateAnchorOffset[1]):-h/2;
                         const float sx=d.alternateQuad?d.alternateScaleXY[0]:d.rect.transform[2],sy=d.alternateQuad?d.alternateScaleXY[1]:d.rect.transform[2];
-                        exactCorners=nativeSpriteExactCorners(x,y,w,h,ox,oy,sx,sy,d.alternateQuad?d.alternateAngle:d.rect.transform[1],!d.alternateQuad||d.alternateRotate);
-                        if(!exactCorners){++result.failed;report("Unverified authored sprite rotation range");continue;}
-                        a.Uniform4fv(exactX_,1,exactCorners->x.data());a.Uniform4fv(exactY_,1,exactCorners->y.data());alternateMode[3]=1.f;
+                        if(!nativeSpriteExactCornersAdmitted(x,y,w,h,ox,oy,sx,sy,d.alternateQuad?d.alternateAngle:d.rect.transform[1],!d.alternateQuad||d.alternateRotate)){++result.failed;report("Unverified authored sprite rotation range");continue;}
+                        alternateMode[3]=2.f;
                     }
                     a.Uniform4fv(alternateAnchorScale_,1,alternateAnchorScale.data());a.Uniform4fv(alternateMode_,1,alternateMode.data());
                     a.Uniform4uiv(texture_,1,d.rect.texture.data());a.Uniform1ui(textureHeight_,d.rect.textureHeight);a.Uniform1ui(glyphLinear_,glyph?1u:0u);const std::array<U,4> titleUniform{titleLinear?1u:0u,titleSpec.maskX,titleSpec.maskY,0u};a.Uniform4uiv(titleSampling_,1,titleUniform.data());
@@ -247,7 +275,7 @@ public:
                     a.ColorMask(1,1,1,(bonusGlyph||pauseOption||(pausePanel&&d.pausePanelTest!=0x30000u)||(pauseMarker&&d.pausePanelTest==0x33001u)||pauseFooterSprite)?0:1);
                     if(enemyMarker||magicPip||aerialEffect){a.Enable(0x0b71);a.DepthFunc(0x0203);a.DepthMask(aerialEffect?0:1);}else{a.Disable(0x0b71);a.DepthMask(0);}
                     a.DrawArrays(0x0005,0,4);++result.drawn;
-                    if(exactCorners){static unsigned samples{};if(samples<12||samples%240==0)std::fprintf(stderr,"[native-sprite-exact-corners-draw] frame=%llu source=%x caller=%x angle=%g scale=%g,%g corners=%g,%g;%g,%g;%g,%g;%g,%g legacy_read=0\n",(unsigned long long)frame.frameId,d.sourceFunction,d.gameCaller,d.alternateQuad?d.alternateAngle:d.rect.transform[1],d.alternateQuad?d.alternateScaleXY[0]:d.rect.transform[2],d.alternateQuad?d.alternateScaleXY[1]:d.rect.transform[2],exactCorners->x[0],exactCorners->y[0],exactCorners->x[1],exactCorners->y[1],exactCorners->x[2],exactCorners->y[2],exactCorners->x[3],exactCorners->y[3]);++samples;}
+                    if(exactCorners||alternateMode[3]>1.f){static unsigned samples{};if(samples<12||samples%240==0)std::fprintf(stderr,"[native-sprite-exact-corners-draw] frame=%llu source=%x caller=%x angle=%g scale=%g,%g corners=gpu legacy_read=0\n",(unsigned long long)frame.frameId,d.sourceFunction,d.gameCaller,d.alternateQuad?d.alternateAngle:d.rect.transform[1],d.alternateQuad?d.alternateScaleXY[0]:d.rect.transform[2],d.alternateQuad?d.alternateScaleXY[1]:d.rect.transform[2]);++samples;}
                     if(playerPip){++result.playerHealthGlow;++result.diagnosticPlayerGlow;}if(bonusAdditive)++result.bonusAdditive;if(bonusGlyph)++result.bonusGlyphRgbOnly;if(glyph)++result.diagnosticGlyphLinear;if(titleLinear)++result.diagnosticTitleLinear;
                     if(d.magicChargeWidthAfter!=NativeHudMagicNoCore)drawMagicSolid(d.magicChargeWidthAfter);
                     if(!glyph&&!enemyMarker&&!aerialEffect&&!pauseOption&&!pauseTint&&!pausePanel&&!pauseMarker&&!pauseFooterBand&&!pauseFooterSprite&&d.rect.depth!=0xffffu)++result.diagnosticDepth; // rendered ordered, depth mapping not verified

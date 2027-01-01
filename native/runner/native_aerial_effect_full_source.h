@@ -45,7 +45,8 @@ inline std::optional<NativeAerialFullSource> prepareNativeAerialFullSource(std::
  // native texture identity/pixels never read legacy generated tags.
  s.assetMeta=guest+0x20;s.assetMetaHalf=nativeHudU16(b,s.assetMeta+4);const auto tex0=nativeHudU64(b,s.assetMeta+0x18);s.binding=(tex0&~(uint64_t(0x3fff)|uint64_t(0x3fff)<<37))|0x2740u|(uint64_t(0x2720u)<<37);
  s.sprite={guest,(bbox[0]+bbox[2])/32-0x6c0,(bbox[1]+bbox[3])/32-0x710,0,64,128,128,128,halfW/8,halfH/8,0,0,-1,-1,0x2720,1};
- const auto corners=nativeSpriteExactCorners(s.sprite.x,s.sprite.y,s.sprite.w,s.sprite.h,-s.sprite.w/2,-s.sprite.h/2,1.f,1.f,angle,true);if(!corners||corners->y[3]<-32768.f||corners->y[3]>32767.f)return fail("sprite-corners");
+ const int64_t y3AbsBound=std::abs(int64_t(s.sprite.y))+2*(32+64);
+ if(!nativeSpriteExactCornersAdmitted(s.sprite.x,s.sprite.y,s.sprite.w,s.sprite.h,-s.sprite.w/2,-s.sprite.h/2,1.f,1.f,angle,true)||y3AbsBound>32767)return fail("sprite-corners");
  const int64_t dx=0x800-int64_t(w(0x50)>>4),dy=0x800-int64_t(w(0x54)>>4);if(std::abs(dx)>32767||std::abs(dy)>32767||dx*dx+dy*dy>INT32_MAX)return fail("distance");
  s.distanceSquared=float(dx*dx+dy*dy);s.lo=uint32_t(dy*dy);
  const auto falloff=nativeAerialOriginalFalloff(s.distanceSquared);s.returnF0=falloff.value;s.alpha=falloff.alpha;s.condition=falloff.negative;

@@ -14,7 +14,7 @@ struct NativePauseMarkerArgsReceipt {
   return ra==caller&&g[31]==0x2a9f6cu&&uint64_t(g[29])+0xc0u==parentSp&&a.zimAddress==texture&&g[5]==builder&&g[6]==x&&g[7]==y&&g[8]==depth&&g[9]==alpha&&g[10]==red&&g[11]==green&&std::bit_cast<uint32_t>(theta)==angle&&std::bit_cast<uint32_t>(factor)==scale;
  }
 };
-struct NativePauseMapMarker{uint32_t group{},actor{},row{},test{},depth{};NativeSpriteCorners corners;NativeHudSceneSubmission draw;};
+struct NativePauseMapMarker{uint32_t group{},actor{},row{},test{},depth{};NativeHudSceneSubmission draw;};
 // 26D120 stable-map markers. Source is the original actor/map table and
 // transformed sprite arguments, including original selector and pulse.
 // This helper does not enumerate/guess missing actors and never reads GIF.
@@ -39,7 +39,7 @@ inline std::optional<NativePauseMapMarker> nativePauseMapMarkerSource(std::span<
  if((group==0&&receipt)||(group!=0&&(!receipt||!receipt->matches(caller,g,a,angle,scale))))return fail(19);
  if(a.alpha!=expectedAlpha||std::bit_cast<uint32_t>(scale)!=std::bit_cast<uint32_t>(expectedScale)||!std::isfinite(scale)||!std::isfinite(angle)||!nativeHudRange(0x4fa9b4,4,b.size())){static unsigned n{};if(n++<24)std::fprintf(stderr,"[native-pause-marker-pulse-reject] caller=%x gp=%x pulse=%d alpha=%u expected_alpha=%u scale=%08x expected_scale=%08x constants=%08x,%08x,%08x,%08x,%08x\n",caller,g[28],pulse,a.alpha,expectedAlpha,std::bit_cast<uint32_t>(scale),std::bit_cast<uint32_t>(expectedScale),nativeHudU32(b,g[28]-0x42d8),nativeHudU32(b,g[28]-0x42d4),nativeHudU32(b,g[28]-0x42d0),nativeHudU32(b,g[28]-0x42cc),nativeHudU32(b,g[28]-0x42c8));return fail(12);}
  const auto pack=nativeHudU32(b,0x4fa9b4);if(!nativeHudRange(pack,0x18,b.size())||nativeHudU32(b,pack)!=0x006b7066u||nativeHudU32(b,pack+8)<=row)return fail(13);const uint64_t rowAddr=uint64_t(pack)+nativeHudU32(b,pack+0x14)+16u*row;if(rowAddr>UINT32_MAX||!nativeHudRange(size_t(rowAddr),4,b.size())||nativeHudU32(b,size_t(rowAddr))!=a.zimAddress)return fail(14);
- NativeHudTexture src{};uint64_t id{};if(!readNativeHudGuestTexture(b,a.zimAddress,src)||!nativeHudContentIdentity(b,src,id))return fail(15);auto archive=nativeHudFreezeLiveSource(b,src,NativeHudLiveSourceRoot,id);if(!archive)return fail(16);auto corners=nativeSpriteExactCorners(a.x,a.y,src.width,src.height,-int(src.width)/2,-int(src.height)/2,scale,scale,angle,true);if(!corners)return fail(17);
- NativePauseMapMarker out{group,actor,row,test,a.depth,*corners,{}};auto& d=out.draw;d.sourceFunction=0x2a9754u;d.gameCaller=caller;d.archive=std::move(archive);d.contentId=id;if(!decodeNativeHudTransformedRect(a,d.archive->textures[0],angle,scale,d.rect))return fail(18);return out;
+  NativeHudTexture src{};uint64_t id{};if(!readNativeHudGuestTexture(b,a.zimAddress,src)||!nativeHudContentIdentity(b,src,id))return fail(15);if(src.width>65535u||src.height>65535u||!nativeSpriteExactCornersAdmitted(a.x,a.y,int32_t(src.width),int32_t(src.height),-int32_t(src.width)/2,-int32_t(src.height)/2,scale,scale,angle,true))return fail(17);auto archive=nativeHudFreezeLiveSource(b,src,NativeHudLiveSourceRoot,id);if(!archive)return fail(16);
+  NativePauseMapMarker out{group,actor,row,test,a.depth,{}};auto& d=out.draw;d.sourceFunction=0x2a9754u;d.gameCaller=caller;d.archive=std::move(archive);d.contentId=id;if(!decodeNativeHudTransformedRect(a,d.archive->textures[0],angle,scale,d.rect))return fail(18);return out;
 }
 }
