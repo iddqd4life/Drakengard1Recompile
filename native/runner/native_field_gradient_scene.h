@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include "native_field_gradient.h"
 #include "gradient_engine_bridge/engine_state_extraction.h"
 #include <memory>
