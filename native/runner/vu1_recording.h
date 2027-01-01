@@ -1,4 +1,5 @@
 #pragma once
+#include "vu_liveness_trace.h"
 
 // Opt-in VU1 run recorder for native/tools/vu1_replay. Nothing is opened or
 // recorded unless DRAKENGARD_VU1_RECORD names an output file:
@@ -7,6 +8,7 @@
 //   DRAKENGARD_VU1_RECORD_AT=<sec>    skip runs until <sec> after recorder init (default 0)
 //   DRAKENGARD_VU1_RECORD_COUNT=<n>   number of runs to record (default 4000)
 //   DRAKENGARD_VU1_RECORD_PC=<pc>     only record MSCAL runs starting at <pc> (accepts 0x..)
+//   DRAKENGARD_VU1_RECORD_CODE_HASH=<hex> only record matching full 16KiB code FNV-1a (1..16 hex digits, optional 0x)
 //
 // Integration: wrap each VU1 execute()/resume() call:
 //
@@ -25,6 +27,7 @@
 // records still carry code/state/data/cycles and zero packets.
 
 #include "vu1_trace.h"
+#include "vu1_record_code_filter.h"
 #include "runtime/ps2_memory.h"
 
 #include <cerrno>
@@ -69,6 +72,12 @@ namespace drakengard
                 return;
             }
 
+            const uint64_t generation = memory.getVU1CodeGeneration();
+            if (!m_codeFilter.accepts(generation, code))
+            {
+                body();
+                return;
+            }
             m_inRun = true;
             struct RunGuard
             {
@@ -82,7 +91,6 @@ namespace drakengard
             record.top = top;
             record.itop = itop;
             record.maxCycles = maxCycles;
-            const uint64_t generation = memory.getVU1CodeGeneration();
             if (!m_wroteCode || generation != m_codeGeneration)
             {
                 record.code.assign(code, code + Vu1TraceRecord::kMemorySize);
@@ -149,6 +157,15 @@ namespace drakengard
                     return;
                 }
                 m_onlyPc = static_cast<int64_t>(pc);
+            }
+            if (const char* text = std::getenv("DRAKENGARD_VU1_RECORD_CODE_HASH"))
+            {
+                if (!m_codeFilter.configure(text))
+                {
+                    std::fprintf(stderr, "[vu1-record] invalid DRAKENGARD_VU1_RECORD_CODE_HASH=%s\n", text);
+                    return;
+                }
+                std::fprintf(stderr, "[vu1-record] code_hash_filter=%016llx\n", static_cast<unsigned long long>(m_codeFilter.target()));
             }
             m_out = std::fopen(path, "wb");
             if (!m_out)
@@ -218,6 +235,7 @@ namespace drakengard
         uint64_t m_written = 0u;
         int64_t m_onlyPc = -1;
         uint64_t m_codeGeneration = 0u;
+        Vu1RecordCodeFilter m_codeFilter;
         bool m_wroteCode = false;
         bool m_inRun = false;
     };
@@ -226,7 +244,11 @@ namespace drakengard
     void runVu1Recorded(VU1Interpreter &vu1, PS2Memory &memory, bool resume, uint32_t startPC,
                         uint32_t top, uint32_t itop, uint32_t maxCycles, Body &&body)
     {
-        Vu1Recorder::instance().run(vu1, memory, resume, startPC, top, itop, maxCycles,
-                                    std::forward<Body>(body));
+        vuLiveRun(vu1,memory,resume,startPC,top,itop,[&]{
+        vuProducerRun(vu1,memory,resume,startPC,top,itop,[&]{
+            Vu1Recorder::instance().run(vu1, memory, resume, startPC, top, itop, maxCycles,
+                                        std::forward<Body>(body));
+        });
+        });
     }
 } // namespace drakengard

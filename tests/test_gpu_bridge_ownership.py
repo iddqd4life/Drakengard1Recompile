@@ -58,6 +58,60 @@ template<class F> void runGpuTask(F&& fn) { ++mockGpuTasks; fn(); }
 }
 """
 
+# Experimental restoration is outside this ownership test. Keep its opt-in
+# entry points disabled while compiling the production bridge unchanged.
+MOCK_EXPERIMENTS = r"""
+#pragma once
+#include <array>
+#include <bitset>
+#include <cstdint>
+#include <optional>
+#include <cstdio>
+namespace drakengard {
+enum class ScratchReadbackReason { Unknown, ColorPublish, FullPublish, Clut, ShortPalette, ScratchRestore, HostUpload };
+struct ScratchReadbackReasonScope { explicit ScratchReadbackReasonScope(ScratchReadbackReason) {} };
+inline bool gsExperimentalShortPaletteEnabled() { return false; }
+inline bool gsExperimentalWaterOverwriteEnabled() { return false; }
+inline bool gsExperimentalBlurScratchReleaseEnabled() { return false; }
+inline bool nativeGsExperimentalTainted() { return false; }
+inline bool nativeGsExperimentalArmed() { return false; }
+inline bool nativeGsExperimentalEnv(const char*) { return false; }
+inline bool gsDiagnosticReferenceCaptureStopped() { return false; }
+inline void nativeGsExperimentalRequireHealthy() {}
+inline void nativeGsExperimentalFail(const char*) {}
+struct WaterOverwritePlan {
+    struct { int key{}; } source;
+    std::bitset<512> targetPages;
+    bool valid() const { return false; }
+};
+struct WaterOverwriteGpuCommit {
+    decltype(WaterOverwritePlan::source) source;
+    std::bitset<512> pages;
+    bool a,b,c,d,e,f,g;
+};
+struct MockWaterAsset {};
+struct MockWaterLookup { const MockWaterAsset* asset{}; };
+inline std::optional<MockWaterLookup> waterPhysicalLookup(int) { return {}; }
+inline bool waterOverwritePaletteExact(const uint32_t*, const MockWaterAsset&) { return false; }
+template<class C, class B> bool waterOverwriteGpuCommandExact(const C&, const B&) { return false; }
+struct ScratchPalettePlan {
+    std::bitset<16384> staleBefore;
+    std::array<uint8_t,8192> page{};
+    bool valid() const { return false; }
+};
+inline bool scratchPaletteDiscardAllowed(const ScratchPalettePlan&,const std::bitset<16384>&,const std::bitset<512>&) { return false; }
+struct NativeScratchOverwritePlan {
+    struct { uint32_t base{},bw{},psm{},x{},y{},w{},h{}; uint64_t bytes{}; std::bitset<16384> blocks; } shape;
+    uint64_t transaction{},payloadFnv{};
+    std::bitset<512> pages,wholePages,discardablePages;
+    bool validDiscardProof() const { return false; }
+    bool writeWithDiscard(uint8_t*,size_t) const { return false; }
+    uint32_t pageWrittenMask(unsigned) const { return 0; }
+};
+inline bool nativeScratchGpuDiscardSafe(const NativeScratchOverwritePlan&,const std::bitset<512>&,const std::bitset<512>&) { return false; }
+}
+"""
+
 MOCK_GPU = r"""
 #pragma once
 #include <algorithm>
@@ -74,6 +128,8 @@ namespace gpu_detail {
 using U = uint32_t;
 using Command = std::array<U, 320>;
 inline std::vector<Command> cmds;
+struct MockSceneStats { void reset() {} };
+inline MockSceneStats sceneStats;
 inline uint8_t* vram{};
 inline bool isProgressiveSnapshot(const Command&) { return false; }
 struct Footprint {
@@ -121,6 +177,9 @@ struct Device {
     uint64_t stagedUploadBytes{};
     bool storageReady{};
     int invalidations{}, initializations{}, publishCalls{};
+    uint64_t readbackCalls{}, drawCount{};
+    void barrier(unsigned) {}
+    unsigned error() { return 0; }
     void invalidateStorage() {
         uploadEvents.clear();
         stagedUploadBytes = 0;
@@ -560,6 +619,10 @@ class GpuBridgeOwnershipTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             (tmp / "gs_gpu_context.h").write_text(MOCK_CONTEXT, encoding="utf-8")
+            (tmp / "native_blur_scratch_release.h").write_text(MOCK_EXPERIMENTS, encoding="utf-8")
+            for name in ("native_water_retained_overwrite.h", "native_short_palette_restore.h",
+                         "native_gs_experimental_gate.h"):
+                (tmp / name).write_text("#pragma once\n", encoding="utf-8")
             mock_gpu = MOCK_GPU.replace("__PRODUCTION_QUEUE_UPLOAD__", production_queue_upload())
             mock_gpu = mock_gpu.replace("__PRODUCTION_TEXTURE_FOOTPRINT__",
                                         production_texture_footprint())

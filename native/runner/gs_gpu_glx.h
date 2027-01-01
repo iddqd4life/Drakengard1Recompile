@@ -1,5 +1,5 @@
 #pragma once
-// Include once, at the end of the GS backend translation unit.
+// Platform implementation included once by native_host_gl_context.cpp. 
 #include "gs_gpu_context.h"
 #include <GL/glx.h>
 #include <GL/glxext.h>
@@ -159,7 +159,11 @@ GpuContextScope::~GpuContextScope() {
     }
     d.mutex.unlock();
 }
-inline void runOnRasterThread(void (*fn)(void*), void* context) {
+// This platform path uses synchronous caller-owned context, not a worker.
+bool nativeRasterIdleServiceSupported() noexcept {return false;}
+bool installNativeRasterIdleService(NativeRasterServiceFn,void*) noexcept {return false;}
+bool removeNativeRasterIdleService(NativeRasterServiceFn,void*) noexcept {return false;}
+void runOnRasterThread(void (*fn)(void*), void* context) {
     GpuContextScope scope;
     fn(context);
 }

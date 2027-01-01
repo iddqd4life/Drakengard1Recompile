@@ -6,12 +6,15 @@
 #include <fstream>
 #include <span>
 #include <stdexcept>
+#include "gs_capture_trace_mode.h"
+#include "native_terrain_path1_runtime.h"
 
 namespace drakengard {
 struct GsKickOrigin {
     bool known{};
     uint32_t submitPc{}, vuAddress{}, bytes{};
     uint64_t issueCycle{}, submitCycle{};
+    uint64_t terrainPath1Token{};
 };
 // Serialized EE owner only. Metadata follows the actual arbiter-owned copy,
 // including delayed/reordered delivery. No guest or packet bytes are modified.
@@ -45,20 +48,23 @@ inline const char* gsPath1CaptureDirectory() {
     static const char* path=std::getenv("DRAKENGARD_PATH1_CAPTURE_OUTPUT");
     return path && *path?path:nullptr;
 }
-inline bool gsPath1CaptureNeedsCopiedIdentity() { return gsPath1CaptureDirectory()!=nullptr; }
+inline bool gsPath1CaptureNeedsCopiedIdentity() { return gsPath1CaptureDirectory()!=nullptr||gsOrderedGeometryEnabled()||terrainPath1AdmissionEnabled()||hardNativeIngressProvenanceEnabled(); }
 class GsKickOfferScope {
     GsKickOrigins::Offer previous=gsKickOrigins.offer;
+    terrain_path1::OfferScope terrainOffer;
 public:
-    GsKickOfferScope(const uint8_t* data,uint32_t bytes,GsKickOrigin origin) {
-        if(gsPath1CaptureDirectory())gsKickOrigins.offer={data,bytes,origin};
+    GsKickOfferScope(const uint8_t* data,uint32_t bytes,GsKickOrigin origin) : terrainOffer(data,bytes,origin.terrainPath1Token,origin.submitPc,origin.vuAddress,origin.issueCycle,origin.submitCycle) {
+        if(gsPath1CaptureNeedsCopiedIdentity())gsKickOrigins.offer={data,bytes,origin};
     }
     ~GsKickOfferScope() { gsKickOrigins.offer=previous; }
 };
 inline void relayGsKickOrigin(const uint8_t* data,uint32_t bytes,const uint8_t* copy) {
-    if(gsPath1CaptureDirectory())gsKickOrigins.relay(data,bytes,copy);
+    if(gsPath1CaptureNeedsCopiedIdentity())gsKickOrigins.relay(data,bytes,copy);
+    terrain_path1::relay(data,bytes,copy);
 }
 inline GsKickOrigin takeGsKickOrigin(const uint8_t* data,uint32_t bytes) {
-    return gsPath1CaptureDirectory()?gsKickOrigins.take(data,bytes):GsKickOrigin{};
+    auto origin=gsPath1CaptureNeedsCopiedIdentity()?gsKickOrigins.take(data,bytes):GsKickOrigin{};
+    origin.terrainPath1Token=terrain_path1::take(data,bytes);return origin;
 }
 inline void writeGsKickOrigin(std::ostream& out,const GsKickOrigin& origin) {
     out<<"{\"known\":"<<(origin.known?"true":"false")

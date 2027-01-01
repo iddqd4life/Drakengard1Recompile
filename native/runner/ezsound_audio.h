@@ -14,15 +14,32 @@ struct EzSoundUpload {
     uint32_t state{}, source{}, destination{}, size{};
 };
 
-inline bool parseEzSoundUpload(std::span<const uint8_t> request, EzSoundUpload& upload) noexcept {
-    if (request.size() < 0x14) return false;
+enum class EzSoundUploadResult { NotUpload, Invalid, Valid };
+
+inline EzSoundUploadResult parseEzSoundUpload(std::span<const uint8_t> request,
+                                               EzSoundUpload& upload) noexcept {
+    if (request.size() < 0x14) return EzSoundUploadResult::Invalid;
     const auto word=[&](size_t offset) {
         return uint32_t(request[offset]) | uint32_t(request[offset+1])<<8 |
                uint32_t(request[offset+2])<<16 | uint32_t(request[offset+3])<<24;
     };
     upload={word(4),word(8),word(12),word(16)};
-    return upload.state>=1 && upload.state<=9 && upload.size && upload.size<=0x10000u &&
-           !(upload.size & 15u);
+    if (upload.state >= 1 && upload.state <= 9) {
+        if (upload.size <= 1) return EzSoundUploadResult::NotUpload;
+        return upload.size<=0x10000u && !(upload.size & 15u)
+            ? EzSoundUploadResult::Valid : EzSoundUploadResult::Invalid;
+    }
+    if (!upload.state || upload.size <= 1)
+        return EzSoundUploadResult::NotUpload;
+    if (request.size() != 0x2000 || word(0) != 0 ||
+        word(0x14) != 0 || word(0x18) != 0xf ||
+        // shortcut: only the observed IOP upload buffer is recognized; broaden after proving other buffers.
+        upload.source != 0x48500 || upload.size < 16 || upload.size > 0x10000u ||
+        (upload.size & 15u) || (upload.destination & 15u) ||
+        upload.destination > 0x200000u || upload.size > 0x200000u - upload.destination)
+        return upload.state >= 0xa && upload.state <= 0xd
+            ? EzSoundUploadResult::NotUpload : EzSoundUploadResult::Invalid;
+    return EzSoundUploadResult::Valid;
 }
 
 class EzSoundAudioProducer {
@@ -40,6 +57,8 @@ class EzSoundAudioProducer {
     bool haveCycle_{}, haveUpload_{};
     uint64_t calls_{}, uploadCalls_{}, decodedFrames_{}, decodedSamples_{}, nonzeroSamples_{};
     uint64_t droppedSamples_{}, underruns_{};
+    uint64_t function0Requests_{}, nonUploadRequests_{}, invalidUploadDescriptors_{};
+    uint64_t invalidSources_{}, readFailures_{}, rejectedUploads_{}, identicalUploads_{};
 
 public:
     void reset() noexcept {
@@ -51,12 +70,22 @@ public:
         haveCycle_ = haveUpload_ = false;
         calls_ = uploadCalls_ = decodedFrames_ = decodedSamples_ = nonzeroSamples_ = 0;
         droppedSamples_ = underruns_ = 0;
+        function0Requests_ = nonUploadRequests_ = invalidUploadDescriptors_ = 0;
+        invalidSources_ = readFailures_ = rejectedUploads_ = identicalUploads_ = 0;
     }
 
     void noteRpcCall() noexcept { ++calls_; }
+    void noteUploadRequest(EzSoundUploadResult result) noexcept {
+        ++function0Requests_;
+        if (result == EzSoundUploadResult::NotUpload) ++nonUploadRequests_;
+        else if (result == EzSoundUploadResult::Invalid) ++invalidUploadDescriptors_;
+    }
+    void noteInvalidSource() noexcept { ++invalidSources_; }
+    void noteReadFailure() noexcept { ++readFailures_; }
+    void noteRejectedUpload() noexcept { ++rejectedUploads_; }
 
     bool upload(uint32_t state, uint32_t destination, std::span<const uint8_t> bytes) {
-        if (state < 1 || state > 9 || bytes.empty() || (bytes.size() & 15) ||
+        if (!state || bytes.empty() || (bytes.size() & 15) ||
             destination > SpuRamBytes || bytes.size() > SpuRamBytes - destination)
             return false;
         if (spuRam_.empty()) {
@@ -65,7 +94,10 @@ public:
         }
         ++uploadCalls_;
         auto target = spuRam_.begin() + destination;
-        if (std::equal(bytes.begin(), bytes.end(), target)) return true;
+        if (std::equal(bytes.begin(), bytes.end(), target)) {
+            ++identicalUploads_;
+            return true;
+        }
         std::copy(bytes.begin(), bytes.end(), target);
 
         if (!haveUpload_ || destination != previousUploadEnd_) decoder_.reset();
@@ -142,6 +174,13 @@ public:
     uint64_t nonzeroSamples() const noexcept { return nonzeroSamples_; }
     uint64_t droppedSamples() const noexcept { return droppedSamples_; }
     uint64_t underruns() const noexcept { return underruns_; }
+    uint64_t function0Requests() const noexcept { return function0Requests_; }
+    uint64_t nonUploadRequests() const noexcept { return nonUploadRequests_; }
+    uint64_t invalidUploadDescriptors() const noexcept { return invalidUploadDescriptors_; }
+    uint64_t invalidSources() const noexcept { return invalidSources_; }
+    uint64_t readFailures() const noexcept { return readFailures_; }
+    uint64_t rejectedUploads() const noexcept { return rejectedUploads_; }
+    uint64_t identicalUploads() const noexcept { return identicalUploads_; }
     uint32_t activeStreams() const noexcept {
         return sourcePhase_ / OutputRate < writtenSamples_ ? 1u : 0u;
     }

@@ -51,6 +51,11 @@ public:
             auto& state = modes[static_cast<std::size_t>(observation->mode)];
             if ((!state.lastRequest || observation->request > *state.lastRequest) &&
                 (!state.lastSource || observation->source >= *state.lastSource)) {
+                if (lastObservedMode && *lastObservedMode != observation->mode) {
+                    lastFresh.reset();
+                    lastFreshMode.reset();
+                }
+                lastObservedMode = observation->mode;
                 state.lastRequest = observation->request;
                 ++requests;
                 if (state.lastSource && observation->source == *state.lastSource) {
@@ -58,13 +63,14 @@ public:
                 } else {
                     state.lastSource = observation->source;
                     ++sources;
-                    if (lastFresh && now > *lastFresh) {
+                    if (lastFresh && lastFreshMode == observation->mode && now > *lastFresh) {
                         const auto ms = std::chrono::duration<double, std::milli>(now - *lastFresh).count();
                         // shortcut: retain only the latest 128 intervals per window; increase capacity if high-rate windows need full-window percentiles.
                         intervals[intervalCount % intervals.size()] = ms;
                         ++intervalCount;
                     }
                     lastFresh = now;
+                    lastFreshMode = observation->mode;
                 }
             }
         }
@@ -101,6 +107,8 @@ private:
     std::array<double, 128> intervals{};
     Clock::time_point windowStart{};
     std::optional<Clock::time_point> lastFresh;
+    std::optional<Mode> lastFreshMode;
+    std::optional<Mode> lastObservedMode;
     uint64_t requests{}, sources{}, repeatedSources{}, intervalCount{};
     bool started{};
 };

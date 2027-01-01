@@ -34,7 +34,7 @@ if(runtime_fatal_devices STREQUAL runtime_reset)
 endif()
 include("${REPO_ROOT}/native/runner/cmake/thread_failure.cmake")
 string(REPLACE "    const uint32_t entryPc = ctx->pc;\n    targetFn(rdram, ctx, this);"
-    "    const uint32_t entryPc = ctx->pc;\n    const uint32_t entryRa = getRegU32(ctx, 31);\n    const uint32_t entrySp = getRegU32(ctx, 29);\n    drakengard::diagnoseEeListEntry(entryPc, rdram, *ctx);\n    targetFn(rdram, ctx, this);\n    drakengard::diagnoseEeTransfer(\"dispatch\", sourcePc, entryPc, entryRa, entrySp, rdram, *ctx);"
+    "    const uint32_t entryPc = ctx->pc;\n    const uint32_t entryRa = getRegU32(ctx, 31);\n    const uint32_t entrySp = getRegU32(ctx, 29);\n    drakengard::diagnoseEeListEntry(entryPc, rdram, *ctx);\n    drakengard::nativeGsExperimentalRequireHealthy();\n    targetFn(rdram, ctx, this);\n    drakengard::diagnoseEeTransfer(\"dispatch\", sourcePc, entryPc, entryRa, entrySp, rdram, *ctx);"
     runtime_diagnostic "${runtime_fatal_devices}")
 if(runtime_diagnostic STREQUAL runtime_fatal_devices)
     message(FATAL_ERROR "Pinned guest dispatch target invocation changed")
@@ -129,7 +129,25 @@ drakengard_replace_pinned(runtime_presentation_metric
     "host frame texture initialization")
 drakengard_replace_pinned(runtime_presentation_metric
     "        UploadFrame(frameTex, this, presentWidth, presentHeight);"
-    "        drakengard::perfOverlayBeginFrame();\n        UploadFrame(frameTex, this, presentWidth, presentHeight, livePresenter);\n        drakengard::perfOverlayEndUpload();"
+    [=[        drakengard::perfOverlayBeginFrame();
+        drakengard::NativeModelPreparedPreview nativePrepared{};
+        const bool exclusiveNative = drakengard::nativeRenderExclusive();
+        const bool nativeMode = drakengard::nativeRenderMode() != drakengard::NativeRenderMode::Default;
+        const bool tryNativeScanout = nativeMode || drakengard::nativeSceneSkipLegacyHostScanout();
+        if (tryNativeScanout) nativePrepared = drakengard::prepareNativeModelPreview();
+        const bool nativeOwnsScanout = exclusiveNative || (nativePrepared.continuous && nativePrepared.texture && nativePrepared.readyFence && GetScreenWidth() > 0 && GetScreenHeight() > 0);
+        if (drakengard::nativeGsExperimentalFatal() || (drakengard::nativeGsExperimentalTainted() && !nativeOwnsScanout)) {
+            drakengard::nativeGsExperimentalFail("native publication missing or fatal after legacy raster omission");
+            drakengard::cancelPreparedNativeModelPreview(nativePrepared);
+            requestStop(); break;
+        }
+        if (!nativeOwnsScanout) UploadFrame(frameTex, this, presentWidth, presentHeight, livePresenter);
+        if (drakengard::nativeGsExperimentalFatal() || (drakengard::nativeGsExperimentalTainted() && !nativeOwnsScanout)) {
+            drakengard::nativeGsExperimentalFail("legacy presentation forbidden after raster omission");
+            drakengard::cancelPreparedNativeModelPreview(nativePrepared);
+            requestStop(); break;
+        }
+        drakengard::perfOverlayEndUpload();]=]
     "host live GS latch")
 drakengard_replace_pinned(runtime_presentation_metric
     "        BeginDrawing();\n        ClearBackground"
@@ -150,15 +168,59 @@ drakengard_replace_pinned(runtime_presentation_metric
             dstWidth,
             dstHeight};
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);]=]
-    "        const auto screenWidth = static_cast<float>(GetScreenWidth());\n        const auto screenHeight = static_cast<float>(GetScreenHeight());\n        const bool liveDrawn = livePresenter.draw(screenWidth, screenHeight);\n        if (!liveDrawn)\n            framePresenter.draw(presentWidth, presentHeight, screenWidth, screenHeight,\n                drakengard::hostFieldSampleOffset(drakengard::latchedHostScanoutMode,\n                    drakengard::gsLatchedHostTick, drakengard::latchedHostProgressive));\n        livePresenter.drawFpsOverlay();"
+     [=[        const auto screenWidth = static_cast<float>(GetScreenWidth());
+        const auto screenHeight = static_cast<float>(GetScreenHeight());
+        bool liveDrawn = false;
+        if (!nativeOwnsScanout && !drakengard::nativeGsExperimentalTainted() && !drakengard::nativeGsExperimentalFatal()) {
+            liveDrawn = livePresenter.draw(screenWidth, screenHeight);
+            if (!liveDrawn)
+                framePresenter.draw(presentWidth, presentHeight, screenWidth, screenHeight,
+                    drakengard::hostFieldSampleOffset(drakengard::latchedHostScanoutMode,
+                        drakengard::gsLatchedHostTick, drakengard::latchedHostProgressive));
+        }
+        bool nativeDrawn = false;
+        if (tryNativeScanout) nativeDrawn = drakengard::drawPreparedNativeModelPreview(nativePrepared, screenWidth, screenHeight);
+        else drakengard::drawNativeModelPreview(screenWidth, screenHeight);
+        if (drakengard::nativeGsExperimentalFatal() || (drakengard::nativeGsExperimentalTainted() && !nativeDrawn)) {
+            drakengard::nativeGsExperimentalFail("native texture not drawn after legacy raster omission");
+            rlDrawRenderBatchActive(); ClearBackground(BLACK); requestStop();
+        }
+        if (!exclusiveNative) livePresenter.drawFpsOverlay();
+        if (exclusiveNative && !nativeDrawn) {
+            rlDrawRenderBatchActive(); ClearBackground(BLACK);
+            static bool reportedMissing = false;
+            if (!reportedMissing) {
+                std::fprintf(stderr, "[native-render-only] no supported current native scene; displaying black until available\n");
+                reportedMissing = true;
+            }
+        }]=]
     "host frame draw")
 drakengard_replace_pinned(runtime_presentation_metric
     "        EndDrawing();"
-    "        drakengard::perfOverlayEndDraw();\n        drakengard::perfOverlayBeginPresent();\n        EndDrawing();\n        livePresenter.windowPresented(liveDrawn, frameTex.id != 0 && presentWidth && presentHeight, screenWidth, screenHeight);"
+    [=[        drakengard::perfOverlayEndDraw();
+        drakengard::perfOverlayBeginPresent();
+        if(drakengard::nativeQualityDirectory())drakengard::nativeQualityProbe.before(exclusiveNative,nativeDrawn,drakengard::nativeQualityPreparedScene(nativePrepared,nativeDrawn),screenWidth,screenHeight);
+        EndDrawing();
+        if(drakengard::nativeQualityDirectory())drakengard::nativeQualityProbe.after();
+        if (nativeDrawn && !nativePrepared.title && nativeMode)
+            drakengard::nativeRenderFieldPresented();
+        if (nativeOwnsScanout && nativeDrawn) {
+            drakengard::perfOverlayObservePresented(std::nullopt);
+            drakengard::nativePreviewWindowPresented(nativePrepared.frameId); drakengard::nativePreparedTracePresented(nativePrepared);
+            if (!drakengard::nativeGsExperimentalFatal()) drakengard::nativeGsExperimentalNoteNativePresented(nativePrepared.frameId);
+        } else if (!exclusiveNative) livePresenter.windowPresented(liveDrawn, !nativeOwnsScanout && frameTex.id != 0 && presentWidth && presentHeight, screenWidth, screenHeight);
+        if (exclusiveNative && nativeDrawn) {
+            static bool reportedExclusive = false;
+            if (!reportedExclusive) {
+                std::fprintf(stderr, "[native-render-only] first exclusive present scene=%s frame=%llu\n",
+                    nativePrepared.title ? "title" : "field", (unsigned long long)nativePrepared.frameId);
+                reportedExclusive = true;
+            }
+        }]=]
     "host window presentation")
 drakengard_replace_pinned(runtime_presentation_metric
     "        uint32_t presentWidth = FB_WIDTH;"
-    "        if (drakengard::gsFieldHotkeyEnabled() && IsWindowFocused() && IsKeyPressed(KEY_F8)) drakengard::armGsFieldCapture();\n        if (!IsWindowState(FLAG_WINDOW_HIDDEN) && IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();\n        uint32_t presentWidth = FB_WIDTH;"
+    "        if (!drakengard::nativeGsExperimentalRequested() && drakengard::gsFieldHotkeyEnabled() && IsWindowFocused() && IsKeyPressed(KEY_F8)) drakengard::armGsFieldCapture();\n        if (!IsWindowState(FLAG_WINDOW_HIDDEN) && IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();\n        uint32_t presentWidth = FB_WIDTH;"
     "host fullscreen input")
 drakengard_replace_pinned(runtime_presentation_metric
     "    UnloadTexture(frameTex);\n    CloseWindow();"
@@ -228,7 +290,7 @@ drakengard_replace_pinned(runtime_presentation_metric
     "    drakengard::observeGsRgb(s_scratch, width, height);"
     "    drakengard::captureGsFields(drakengard::gsLatchedHostTick, drakengard::latchedHostScanoutMode, width, height, s_scratch, displayFbp, sourceFbp);\n    drakengard::observeGsRgb(s_scratch, width, height);"
     "bounded host field capture")
-set(runtime_presentation_metric "#include \"gs_field_diagnostic.h\"\n${runtime_presentation_metric}")
+set(runtime_presentation_metric "#include \"gs_field_diagnostic.h\"\n#include \"native_gs_experimental_gate.h\"\n${runtime_presentation_metric}")
 file(CONFIGURE OUTPUT "${runtime_file}"
     CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_live_presenter.h\"\n#include \"capture/gs_frame_replay_export.h\"\n#include <exception>\n#include \"game_thread_guard.h\"\n#include \"kernel_functions.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"sif_transport.h\"\n#include \"ee_transfer_diagnostic.h\"\n#include \"mtvu.h\"\n#include \"vu1_recording.h\"\n${runtime_presentation_metric}" @ONLY)
 set_source_files_properties("${runtime_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
@@ -251,7 +313,7 @@ drakengard_replace_pinned(runtime_header
     "    drakengard::Vif1VpuStat vu0_vpu_stat;\n"
     "PS2Runtime VPU_STAT read proxy")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/private_headers")
-file(WRITE "${CMAKE_BINARY_DIR}/private_headers/ps2_runtime.h" "${runtime_header}")
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/private_headers/ps2_runtime.h" CONTENT "${runtime_header}" @ONLY)
 if(MSVC)
     target_compile_options(ps2_runtime PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_BINARY_DIR}/private_headers/ps2_runtime.h>")
 else()

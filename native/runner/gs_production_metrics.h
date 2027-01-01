@@ -5,6 +5,7 @@
 #include "vif_unpack_observation.h"
 #include "gs_path1_capture.h"
 #include "gs_fragment_probe.h"
+#include "gs_capture_trace_meta.h"
 #include <memory>
 #include <sstream>
 #include <algorithm>
@@ -175,7 +176,7 @@ class GsDmaCpuScope {
     std::optional<GsDmaCpuContext> previous;
 public:
     GsDmaCpuScope(bool gifWrite,uint32_t pc,uint32_t ra,uint32_t sp,const uint8_t* ram,uint32_t size) {
-        if (!gifWrite || !gsMetricPath()) return;
+        if (!gifWrite || (!gsMetricPath()&&!gsTitleSourceTicketEnabled()&&!hardNativeIngressProvenanceEnabled())) return;
         previous=gsDmaCpuContext;
         gsDmaCpuContext={}; gsDmaCpuContext.known=true;
         gsDmaCpuContext.pc=pc; gsDmaCpuContext.ra=ra; gsDmaCpuContext.sp=sp;
@@ -193,9 +194,13 @@ class GsGifPacketScope {
     uint32_t previousBytes{},previousOffset{};
     GsDmaSource* source{};
     GsKickOrigin previousKick;
+    std::optional<GsCapturePacketMetadataScope> captureMetadata;
+    std::optional<terrain_path1::DeliveryScope> terrainPath1Delivery;
 public:
     GsGifPacketScope(unsigned path, const uint8_t* data, uint32_t bytes) {
         const auto kick=path==1?takeGsKickOrigin(data,bytes):GsKickOrigin{};
+        if(terrainPath1AdmissionEnabled())terrainPath1Delivery.emplace(path,data,bytes,kick.terrainPath1Token);
+        if(gsCapturePacketProvenanceEnabled())captureMetadata.emplace(path,data,bytes,kick);
         if (!gsMetricPath()) return;
         previousKick=gsCurrentKickOrigin;gsCurrentKickOrigin=kick;
         previous = gsGifPacketContext;

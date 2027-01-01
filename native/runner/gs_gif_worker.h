@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "native_phase_time.h"
+#include "native_gs_experimental_gate.h"
 
 class GS;
 
@@ -51,6 +52,7 @@ public:
     }
 
     void enqueue(const uint8_t* data, uint32_t sizeBytes, std::optional<uint64_t> tick = std::nullopt) {
+        nativeGsExperimentalRequireHealthy();
         if (!data && sizeBytes)
             throw std::invalid_argument("null GS GIF packet data");
         std::vector<uint8_t> packet;
@@ -64,8 +66,9 @@ public:
             notify = m_queue.empty() && !m_active;
             m_outstanding.fetch_add(1, std::memory_order_release);
             try {
-                m_queue.push_back({std::move(packet), tick});
+                m_queue.push_back({std::move(packet), tick, ++m_submitted});
             } catch (...) {
+                --m_submitted;
                 m_outstanding.fetch_sub(1, std::memory_order_release);
                 m_idle.notify_all();
                 throw;
@@ -77,6 +80,39 @@ public:
 
     std::mutex& submissionMutex() noexcept {
         return m_submissionMutex;
+    }
+
+    std::mutex& syncMutex() noexcept {
+        return m_syncMutex;
+    }
+
+    void beginSyncBoundary() {
+        std::lock_guard lock(m_mutex);
+        m_syncTarget = m_submitted;
+        m_syncActive = true;
+    }
+
+    void waitSyncBoundary() {
+        std::exception_ptr failure;
+        {
+            std::unique_lock lock(m_mutex);
+            if (m_completed < m_syncTarget) {
+                NativeWaitTime timing(gifDrainWaitNanoseconds, gifDrainWaitCount);
+                m_idle.wait(lock, [&] { return m_completed >= m_syncTarget; });
+            }
+            failure = std::exchange(m_failure, {});
+            m_hasFailure.store(false, std::memory_order_release);
+        }
+        if (failure)
+            std::rethrow_exception(failure);
+    }
+
+    void endSyncBoundary() {
+        {
+            std::lock_guard lock(m_mutex);
+            m_syncActive = false;
+        }
+        m_ready.notify_one();
     }
 
     void drain() {
@@ -115,20 +151,29 @@ private:
         for (;;) {
             {
                 std::unique_lock lock(m_mutex);
-                m_ready.wait(lock, [&] { return m_stopping || !m_queue.empty(); });
-                if (m_queue.empty()) {
-                    if (m_stopping)
-                        return;
-                    continue;
+                m_ready.wait(lock, [&] {
+                    return (m_stopping && m_queue.empty()) || (!m_queue.empty() &&
+                        (!m_syncActive || m_queue.front().sequence <= m_syncTarget));
+                });
+                if (m_queue.empty() && m_stopping)
+                    return;
+                if (!m_syncActive) {
+                    packets.swap(m_queue);
+                } else {
+                    while (!m_queue.empty() && m_queue.front().sequence <= m_syncTarget) {
+                        packets.push_back(std::move(m_queue.front()));
+                        m_queue.pop_front();
+                    }
                 }
-                packets.swap(m_queue);
                 m_active = true;
             }
 
             const auto batchSize = packets.size();
+            uint64_t completedSequence{};
             while (!packets.empty()) {
                 auto& packet = packets.front();
                 try {
+                    nativeGsExperimentalRequireHealthy();
                     GsGifWorkerContext context(m_gs, packet.tick);
                     processGsGifPacketOnWorker(m_gs, packet.data.data(), static_cast<uint32_t>(packet.data.size()));
                 } catch (...) {
@@ -138,16 +183,17 @@ private:
                         m_hasFailure.store(true, std::memory_order_release);
                     }
                 }
+                completedSequence = packet.sequence;
 
                 packets.pop_front();
             }
 
             {
                 std::lock_guard lock(m_mutex);
+                m_completed = completedSequence;
                 m_active = !m_queue.empty();
                 m_outstanding.fetch_sub(batchSize, std::memory_order_release);
-                if (!m_active)
-                    m_idle.notify_all();
+                m_idle.notify_all();
             }
         }
     }
@@ -155,19 +201,23 @@ private:
     GS* m_gs;
     std::thread m_thread;
     std::mutex m_submissionMutex;
+    std::mutex m_syncMutex;
     std::mutex m_mutex;
     std::condition_variable m_ready;
     std::condition_variable m_idle;
     struct Packet {
         std::vector<uint8_t> data;
         std::optional<uint64_t> tick;
+        uint64_t sequence;
     };
     std::deque<Packet> m_queue;
     std::exception_ptr m_failure;
     std::atomic<uint64_t> m_outstanding{};
     std::atomic<bool> m_hasFailure{};
+    uint64_t m_submitted{}, m_completed{}, m_syncTarget{};
     bool m_active{};
     bool m_stopping{};
+    bool m_syncActive{};
 };
 
 inline void lockGsGifSubmissionMutex(std::unique_lock<std::mutex>& lock) {
@@ -208,15 +258,28 @@ public:
             return;
         m_worker = getOrCreateGsGifWorker(const_cast<GS*>(gs));
         if (gsGifWorkerContext != gs) {
-            m_submissionLock = std::unique_lock<std::mutex>(m_worker->submissionMutex(), std::defer_lock);
-            lockGsGifSubmissionMutex(m_submissionLock);
-            m_worker->drain();
+            m_syncLock = std::unique_lock<std::mutex>(m_worker->syncMutex());
+            std::unique_lock submission(m_worker->submissionMutex(), std::defer_lock);
+            lockGsGifSubmissionMutex(submission);
+            m_worker->beginSyncBoundary();
+            submission.unlock();
+            try {
+                m_worker->waitSyncBoundary();
+            } catch (...) {
+                m_worker->endSyncBoundary();
+                throw;
+            }
         }
+    }
+    ~GsGifWorkerSyncScope() {
+        if (m_worker && m_syncLock.owns_lock())
+            m_worker->endSyncBoundary();
     }
 
 private:
+    // Do not drain or shut down inside this scope: drain waits on paused work, and shutdown breaks its visibility boundary.
     std::shared_ptr<GsGifWorker> m_worker;
-    std::unique_lock<std::mutex> m_submissionLock;
+    std::unique_lock<std::mutex> m_syncLock;
 };
 
 inline void enqueueGsGifPacket(GS* gs, const uint8_t* data, uint32_t sizeBytes,
@@ -257,3 +320,4 @@ inline void shutdownGsGifWorker(const GS* gs) {
 }
 
 } // namespace drakengard
+

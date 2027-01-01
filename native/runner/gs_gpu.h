@@ -7,8 +7,11 @@
 #include "gs_cpu_fastpath.h"
 #include "gs_gpu_shadow.h"
 #include "gs_dispatch_check_policy.h"
+#include "gs_final_barrier_policy.h"
 #include "gs_gpu_capture.h"
 #include "gs_geometry_capture.h"
+#include "native_gs_experimental_gate.h"
+#include "native_scratch_gpu_readback_audit.h"
 #include "gs_scene_diagnostic.h"
 #include <stdexcept>
 #include <string>
@@ -638,6 +641,9 @@ template<class Signature> auto load(const char* name) {
             reportReadbackProfile();
             return;
         }
+        // Diagnostic snapshot of the exact pages about to be read. The
+        // previous noPublish/empty/skip paths do not issue any GL read.
+        const auto scratchAudit=nativeScratchReadbackAuditEnabled()?nativeScratchReadbackAudit.begin(download.bits,nativeScratchReadbackReason,true):ScratchReadbackTicket{};
         if(profile){
             const auto barrierStarted=std::chrono::steady_clock::now();
             barrier(0x2200);
@@ -670,6 +676,7 @@ template<class Signature> auto load(const char* name) {
                 throw std::runtime_error("GS GPU GL error "+std::to_string(e));
             }
         }
+        if(scratchAudit.active)nativeScratchReadbackAudit.finish(scratchAudit,true);
         gpuNewer&=~newer;
         gpuNewerColor&=~newer;
         gpuNewerDepth&=~newer;
@@ -826,7 +833,11 @@ template<class Signature> auto load(const char* name) {
         tileTable.clear();
         tileIndices.clear();
         tileCounts.clear();
-        drakengard::gsGpuCapture.submit(cmds,uploadEvents,[&](uint8_t* dst){
+        // A pending F8/marker request must never materialize omitted VRAM.
+        nativeGsExperimentalRequireHealthy();
+        if(nativeGsExperimentalTainted()){
+            if(drakengard::gsGpuCapture.pendingOrActive()){nativeGsExperimentalFail("legacy GPU capture after omission");nativeGsExperimentalRequireHealthy();}
+        }else drakengard::gsGpuCapture.submit(cmds,uploadEvents,[&](uint8_t* dst){
             barrier(0x2200);
             bind(ssbo,buffers[0]);
             read(ssbo,0,size,dst);
@@ -929,6 +940,7 @@ template<class Signature> auto load(const char* name) {
         for(U i=0;i<3;i++)base(ssbo,i,buffers[i]);
         if(submitProfileEnabled)cmdNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-cmdStarted).count();
+        if(nativeGsExperimentalTainted()&&nativeGsExperimentalEnv("DRAKENGARD_GS_DISPATCH_SELF_CHECK")){nativeGsExperimentalFail("legacy GPU self-check after omission");nativeGsExperimentalRequireHealthy();}
         dispatchSelfCheck();
         auto broadClass=[](const Command& c){
             int typ=int(c[27]),fp=int(c[4]),zp=int(c[7]);
@@ -1326,7 +1338,7 @@ template<class Signature> auto load(const char* name) {
         std::chrono::steady_clock::time_point finalbarStarted{};
         if(submitProfileEnabled)finalbarStarted=std::chrono::steady_clock::now();
         // Host readback issues GL_BUFFER_UPDATE_BARRIER_BIT only when it consumes GPU-owned pages.
-        if(testMode!=5)barrier(0x2000);
+        if(needsFinalDispatchBarrier(pendingSegmentDispatch,testMode))barrier(0x2000);
         if(submitProfileEnabled)finalbarNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-finalbarStarted).count();
         timeQuery.finish();
@@ -1407,11 +1419,15 @@ template<class Signature> auto load(const char* name) {
     }
 };
 inline Device*& gpuDeviceSlot() { static Device* device{}; return device; }
-inline Device* gpuDeviceIfCreated() noexcept { return gpuDeviceSlot(); }
+inline Device* gpuDeviceIfCreated() noexcept { if constexpr(hardNativeGraphicsBuild())return nullptr;return gpuDeviceSlot(); }
 inline Device& gpuDevice() {
+#if defined(DRAKENGARD_HARD_NATIVE_GRAPHICS) && DRAKENGARD_HARD_NATIVE_GRAPHICS
+    hardNativeLegacyGpuForbidden("legacy-device-create");
+#else
     Device*& slot=gpuDeviceSlot();
     if(!slot) slot=new Device();
     return *slot;
+#endif
 }
 inline bool queueProgressiveSnapshot(uint64_t frame,U sourceFbp,U sourceFbw,U width,U height) {
     if(sourceFbp>=512u||!sourceFbw||!width||!height||width>640u||height>512u)
@@ -1444,6 +1460,10 @@ inline void gpuDiscard() noexcept {
     if(auto* device=gpu_detail::gpuDeviceIfCreated()) device->invalidateStorage();
 }
 inline void gpuFlush(){
+#if defined(DRAKENGARD_HARD_NATIVE_GRAPHICS) && DRAKENGARD_HARD_NATIVE_GRAPHICS
+    if(!gpu_detail::cmds.empty())hardNativeLegacyGpuForbidden("legacy-flush");
+    return;
+#endif
     if(gpu_detail::cmds.empty()&&
        (!gpu_detail::gpuDeviceIfCreated()||gpu_detail::gpuDeviceIfCreated()->uploadEvents.empty()))return;
     const drakengard::GsCpuPhaseScope cpuFlush(drakengard::GsCpuPhase::GpuFlush);
@@ -1502,6 +1522,10 @@ inline void gpuFlush(){
     }
 }
 template<class Lookup> void gpuDraw(const GSPrimitiveBatch& batch,uint8_t* ram,uint32_t bytes,Lookup lookup,const uint32_t* palette=nullptr) {
+#if defined(DRAKENGARD_HARD_NATIVE_GRAPHICS) && DRAKENGARD_HARD_NATIVE_GRAPHICS
+    (void)batch;(void)ram;(void)bytes;(void)lookup;(void)palette;
+    hardNativeLegacyGpuForbidden("legacy-gpu-draw");
+#else
     const drakengard::GsFeTimeScope feDraw(drakengard::GsFeCat::GpuDraw);
     const drakengard::GsCpuPhaseScope cpuDraw(drakengard::GsCpuPhase::GpuDraw);
     using namespace gpu_detail;
@@ -1590,5 +1614,6 @@ template<class Lookup> void gpuDraw(const GSPrimitiveBatch& batch,uint8_t* ram,u
         const uint64_t now=gpuClockNs();
         if(now>=gpuLastFlushNs&&now-gpuLastFlushNs>=flushIntervalNs)gpuFlush();
     }
+#endif
 }
 }

@@ -350,15 +350,6 @@ private:
             Job job;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
-                for (unsigned spin = 0; spin < 2048u; ++spin) {
-                    if (m_stopping || !m_jobs.empty())
-                        break;
-#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
-                    _mm_pause();
-#else
-                    std::atomic_signal_fence(std::memory_order_seq_cst);
-#endif
-                }
                 m_workCv.wait(lock, [&] { return m_stopping || !m_jobs.empty(); });
                 if (m_jobs.empty()) {
                     if (m_stopping)

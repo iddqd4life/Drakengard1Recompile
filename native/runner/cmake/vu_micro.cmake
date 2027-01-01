@@ -148,7 +148,7 @@ function(drakengard_prepare_micro_vf0 upstream_root output)
         drakengard_adapt_vf_write_slots(next)
         drakengard_adapt_pending_write_slots(next)
     endif()
-    set(next "#include \"vu_xgkick.h\"\n#include \"vu1_trace.h\"\n#include \"mtvu_worker.h\"\n#include \"vu_exec_plan.h\"\n#include <bit>\n#include \"caim_vif_trace.h\"\n#include \"vu_micro_vf0.h\"\n#include \"gs_path1_capture.h\"\n#include \"native_phase_time.h\"\n#include \"vif1_phase_time.h\"\n${next}")
+    set(next "#include \"vu_xgkick.h\"\n#include \"vu_xgkick_bulk.h\"\n#include \"vu1_trace.h\"\n#include \"mtvu_worker.h\"\n#include \"vu_exec_plan.h\"\n#include <bit>\n#include \"caim_vif_trace.h\"\n#include \"vu_micro_vf0.h\"\n#include \"gs_path1_capture.h\"\n#include \"native_phase_time.h\"\n#include \"vif1_phase_time.h\"\n${next}")
     drakengard_replace_pinned(next
         "            else if (format == 2u)\n                tagBytes += static_cast<uint64_t>(nloop) * 16u;"
         "            else if (format == 2u || format == 3u)\n                tagBytes += static_cast<uint64_t>(nloop) * 16u;"
@@ -219,12 +219,34 @@ function(drakengard_prepare_micro_vf0 upstream_root output)
     while (m_cycle < targetCycle)
         advanceOneCycle();
 }]=]
-        [=[void VU1Interpreter::advanceTo(uint64_t targetCycle)
+        [=[bool VU1Interpreter::tryBulkXgkickPayload(uint64_t availableCycles)
 {
-    // XGKICK transfers and pending cycle credits progress every cycle.
+    if(m_unit!=Unit::VU1 || !m_xgkick.active || !m_activeVuData || m_stopRequested ||
+       m_pendingHaltD || m_pendingHaltT || m_cycle<m_dataReadyHighWater ||
+       m_flagCount || m_fdiv.valid || m_efuSlots)
+        return false;
+    const auto plan=drakengard::planVuKickBulk(availableCycles,m_xgkick.sourceAddress,
+        m_xgkick.copiedBytes,m_xgkick.currentTagEnd,m_xgkick.cycleCredit,
+        m_activeVuDataSize,XgkickPipeline::kBufferSize,true);
+    if(!plan)return false;
+    // No instruction or pending pipeline writes during this interval; already
+    // decoded GIF payload bytes are stable. Last tag qword stays reference.
+    std::memcpy(m_xgkick.packet.data()+m_xgkick.copiedBytes,
+        m_activeVuData+plan.bankOffset,plan.bytes);
+    m_xgkick.copiedBytes+=plan.bytes;
+    m_xgkick.cycleCredit=0;
+    m_cycle+=plan.cycles;m_state.cycles=m_cycle;
+    drakengard::recordVuKickBulk(plan);
+    return true;
+}
+void VU1Interpreter::advanceTo(uint64_t targetCycle)
+{
+    // Default reference path unchanged. Opt-in batches only proven idle payloads.
     if (m_xgkick.active || m_xgkick.cycleCredit != 0u || targetCycle == m_cycle + 1u)
     {
-        while (m_cycle < targetCycle)
+        if(drakengard::vuKickBulkEnabled()) {
+            while(m_cycle<targetCycle){if(tryBulkXgkickPayload(targetCycle-m_cycle))continue;advanceOneCycle();}
+        }else while (m_cycle < targetCycle)
             advanceOneCycle();
         return;
     }
@@ -255,6 +277,24 @@ function(drakengard_prepare_micro_vf0 upstream_root output)
         commitReadyPipelines();
     }
 }]=] "micro VU advanceTo idle cycle skip")
+    drakengard_replace_pinned(next
+        [=[void VU1Interpreter::flushPipelines()
+{
+    while (pipelinesPending())
+        advanceOneCycle();
+}]=]
+        [=[void VU1Interpreter::flushPipelines()
+{
+    if(drakengard::vuKickBulkEnabled()) {
+        while(pipelinesPending()) {
+            if(tryBulkXgkickPayload(UINT64_MAX-m_cycle))continue;
+            advanceOneCycle();
+        }
+        return;
+    }
+    while (pipelinesPending())
+        advanceOneCycle();
+}]=] "micro VU optional idle XGKICK payload drain")
     drakengard_replace_pinned(next
         [=[    const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;]=]
@@ -562,6 +602,14 @@ function(drakengard_prepare_micro_vf0 upstream_root output)
             readyCycle = calculatePairReadyCycle(decoded);]=]
         "micro VU fixed readiness deadline")
     drakengard_adapt_vu_pipeline_masks(next)
+    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/vu_decode_bank_cache.cmake")
+    drakengard_adapt_vu_bank_cache(next)
+    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/vu_liveness.cmake")
+    drakengard_adapt_vu_liveness(next)
+    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/terrain_lineage.cmake")
+    drakengard_terrain_lineage_core(next)
+    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/terrain_path1_admission.cmake")
+    drakengard_path1_admission_core(next)
     file(CONFIGURE OUTPUT "${output}" CONTENT "${next}" @ONLY)
 endfunction()
 
@@ -1310,50 +1358,47 @@ function(drakengard_adapt_vu_pipeline_masks variable)
 {
     const drakengard::VuHotScope hot(drakengard::VuHotPhase::Ready, m_unit == Unit::VU1);
     uint64_t ready = m_cycle;
-    const auto processVfRead = [&](const VfAccess &access) {
-        if (access.lanes == 0xFu)
-            ready = std::max(ready, m_vfRegReady[access.reg]);
-        else if (access.lanes != 0u)
-        {
-            for (uint32_t component = 0; component < 4u; ++component)
-                if ((access.lanes & laneForComponent(component)) != 0u)
-                    ready = std::max(ready, m_vfReady[access.reg][component]);
-        }
-    };
-    const auto processUsage = [&](const InstructionUsage &usage) {
-        if ((usage.vfReadCount | usage.viRead | usage.accRead) == 0u)
-            return;
-        switch (usage.vfReadCount)
-        {
-        case 0:
-            break;
-        case 1:
-            processVfRead(usage.vfRead[0]);
-            break;
-        case 2:
-            processVfRead(usage.vfRead[0]);
-            processVfRead(usage.vfRead[1]);
-            break;
-        default:
-            for (uint32_t index = 0; index < usage.vfReadCount; ++index)
-                processVfRead(usage.vfRead[index]);
-            break;
-        }
-        for (uint32_t reads = usage.viRead & 0xfffeu; reads != 0u; reads &= reads - 1u)
-            ready = std::max(ready, m_viReady[std::countr_zero(reads)]);
-        if (usage.accRead == 0xFu)
-            ready = std::max(ready, m_accRegReady);
-        else if (usage.accRead != 0u)
-        {
-            for (uint32_t component = 0; component < 4u; ++component)
-                if ((usage.accRead & laneForComponent(component)) != 0u)
-                    ready = std::max(ready, m_accReady[component]);
-        }
-    };
     if ((decoded.readyFlags & 2u) != 0u)
     {
-        processUsage(decoded.upperUsage);
-        processUsage(decoded.lowerUsage);
+        const InstructionUsage &upper = decoded.upperUsage;
+        for (uint32_t index = 0; index < upper.vfReadCount; ++index)
+        {
+            const VfAccess &access = upper.vfRead[index];
+            if (access.lanes == 0xFu)
+                ready = std::max(ready, m_vfRegReady[access.reg]);
+            else
+                for (uint32_t component = 0; component < 4u; ++component)
+                    if ((access.lanes & laneForComponent(component)) != 0u)
+                        ready = std::max(ready, m_vfReady[access.reg][component]);
+        }
+        for (uint32_t reads = upper.viRead & 0xfffeu; reads != 0u; reads &= reads - 1u)
+            ready = std::max(ready, m_viReady[std::countr_zero(reads)]);
+        if (upper.accRead == 0xFu)
+            ready = std::max(ready, m_accRegReady);
+        else
+            for (uint32_t component = 0; component < 4u; ++component)
+                if ((upper.accRead & laneForComponent(component)) != 0u)
+                    ready = std::max(ready, m_accReady[component]);
+
+        const InstructionUsage &lower = decoded.lowerUsage;
+        for (uint32_t index = 0; index < lower.vfReadCount; ++index)
+        {
+            const VfAccess &access = lower.vfRead[index];
+            if (access.lanes == 0xFu)
+                ready = std::max(ready, m_vfRegReady[access.reg]);
+            else
+                for (uint32_t component = 0; component < 4u; ++component)
+                    if ((access.lanes & laneForComponent(component)) != 0u)
+                        ready = std::max(ready, m_vfReady[access.reg][component]);
+        }
+        for (uint32_t reads = lower.viRead & 0xfffeu; reads != 0u; reads &= reads - 1u)
+            ready = std::max(ready, m_viReady[std::countr_zero(reads)]);
+        if (lower.accRead == 0xFu)
+            ready = std::max(ready, m_accRegReady);
+        else
+            for (uint32_t component = 0; component < 4u; ++component)
+                if ((lower.accRead & laneForComponent(component)) != 0u)
+                    ready = std::max(ready, m_accReady[component]);
     }
     const uint8_t waitFlags = decoded.upperUsage.waitFlags | decoded.lowerUsage.waitFlags;
     if (waitFlags != 0u)

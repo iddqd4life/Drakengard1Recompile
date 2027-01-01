@@ -124,8 +124,10 @@ struct RunState {
     uint32_t alarms = 0;
     bool changeVideoMode = false;
     bool palOnly = false;
+    bool makeSecondStartLate = false;
     std::vector<uint32_t> irqOrder;
     std::array<std::chrono::steady_clock::time_point, 53> startTimes{};
+    std::array<std::chrono::steady_clock::time_point, 53> endTimes{};
     std::array<uint32_t, 53> waitResults{};
     std::array<uint32_t, 53> guestFlags{};
     std::array<uint64_t, 53> guestTicks{};
@@ -187,6 +189,9 @@ void vblankCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
     require(tick == g_run->starts + 1u, "VBlank callback tick duplicated or skipped");
     g_run->startTimes.at(tick) = std::chrono::steady_clock::now();
     ++g_run->starts;
+    if (g_run->makeSecondStartLate && tick == 1u)
+        SchedulerTestAccess::setPendingVBlankStartHostDeadline(
+            runtime->eeScheduler(), std::chrono::steady_clock::now() - std::chrono::milliseconds(50));
     if (g_run->stopAfterStarts != 0u && g_run->starts >= g_run->stopAfterStarts) {
         runtime->requestStop();
     }
@@ -219,6 +224,7 @@ void vblankStartIrq(uint8_t *, R5900Context *ctx, PS2Runtime *) {
 void vblankEndIrq(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
     ++g_run->irq3;
     g_run->irqOrder.push_back(3u);
+    g_run->endTimes.at(runtime->eeScheduler().currentVSyncTick()) = std::chrono::steady_clock::now();
     ctx->pc = 0u;
     if (g_run->irq3 == g_run->stopAfterEnds) runtime->requestStop();
 }
@@ -227,7 +233,8 @@ void runScheduler(PS2Runtime &runtime, std::vector<uint8_t> &rdram, RunState &st
                   bool setPalModeBeforeRun = false,
                   SchedulerTestDeadlineSnapshot *pendingAfterReset = nullptr,
                   SchedulerTestDeadlineSnapshot *pendingAfterRun = nullptr,
-                  bool makeInitialVBlankLate = false) {
+                  bool makeInitialVBlankLate = false,
+                  std::chrono::milliseconds initialLateness = std::chrono::seconds(1)) {
     R5900Context mainContext{};
     mainContext.pc = kWaitPc;
     runtime.registerFunction(kWaitPc, waitForNextVBlank);
@@ -250,7 +257,7 @@ void runScheduler(PS2Runtime &runtime, std::vector<uint8_t> &rdram, RunState &st
     }
     if (makeInitialVBlankLate) {
         SchedulerTestAccess::setPendingVBlankStartHostDeadline(
-            scheduler, std::chrono::steady_clock::now() - std::chrono::seconds(1));
+            scheduler, std::chrono::steady_clock::now() - initialLateness);
         if (pendingAfterReset) {
             *pendingAfterReset = SchedulerTestAccess::pendingVBlankStart(scheduler);
         }
@@ -571,13 +578,19 @@ int checkWrongThreadAssertion(const char *executablePath) {
 struct EnvRestore {
     std::optional<std::string> drakengardCatchUp;
     std::optional<std::string> ps2xCatchUp;
+    std::optional<std::string> profile;
+    std::optional<std::string> palRebaseCredit;
     EnvRestore() {
         if (const char *value = std::getenv("DRAKENGARD_EE_CATCHUP")) drakengardCatchUp = value;
         if (const char *value = std::getenv("PS2X_EE_CATCHUP")) ps2xCatchUp = value;
+        if (const char *value = std::getenv("DRAKENGARD_PROFILE")) profile = value;
+        if (const char *value = std::getenv("DRAKENGARD_PAL_REBASE_CREDIT")) palRebaseCredit = value;
     }
     ~EnvRestore() {
         set("DRAKENGARD_EE_CATCHUP", drakengardCatchUp ? drakengardCatchUp->c_str() : nullptr);
         set("PS2X_EE_CATCHUP", ps2xCatchUp ? ps2xCatchUp->c_str() : nullptr);
+        set("DRAKENGARD_PROFILE", profile ? profile->c_str() : nullptr);
+        set("DRAKENGARD_PAL_REBASE_CREDIT", palRebaseCredit ? palRebaseCredit->c_str() : nullptr);
     }
     static void set(const char *name, const char *value) {
 #ifdef _WIN32
@@ -843,6 +856,9 @@ int main(int argc, char **argv) {
         }
     }
     try {
+        EnvRestore profileGuard;
+        EnvRestore::set("DRAKENGARD_PROFILE", "1");
+        EnvRestore::set("DRAKENGARD_PAL_REBASE_CREDIT", nullptr);
         auto runtime = std::make_unique<PS2Runtime>();
         std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
         R5900Context preResetContext{};
@@ -888,8 +904,12 @@ int main(int argc, char **argv) {
         drakengard::schedulerTestDeliveries.clear();
 #endif
         runScheduler(*runtime, rdram, afterReset, true, &pendingAfterReset, &pendingAfterRun);
-        require(afterReset.starts == 50u && afterReset.irq2 == 50u && afterReset.irq3 == 50u,
+        require(afterReset.starts == 50u && afterReset.irq2 == 50u && afterReset.irq3 == 50u &&
+                    afterReset.irqOrder.size() == 100u,
                 "Scheduler reset lost or duplicated its VBlank events");
+        for (size_t i = 0; i < afterReset.irqOrder.size(); ++i)
+            require(afterReset.irqOrder[i] == ((i & 1u) == 0u ? 2u : 3u),
+                    "PAL timing profile changed VBlank IRQ order");
         require(pendingAfterReset.cycle == kDefaultPeriodCycles &&
                     pendingAfterRun.cycle - pendingAfterReset.cycle == 294'912'000u &&
                     pendingAfterRun.hostNanoseconds - pendingAfterReset.hostNanoseconds ==
@@ -899,6 +919,79 @@ int main(int argc, char **argv) {
         checkInsertionsMatchDeliveries(51u, 50u);
         checkFiftyPalIntervals();
 #endif
+
+        RunState profileWindow;
+        profileWindow.stopAfterEnds = 51u;
+        SchedulerTestDeadlineSnapshot profileStart{};
+        SchedulerTestDeadlineSnapshot profilePending{};
+#if DRAKENGARD_SCHEDULER_TEST_HOOKS
+        drakengard::schedulerTestDeadlines.clear();
+        drakengard::schedulerTestDeliveries.clear();
+#endif
+        runScheduler(*runtime, rdram, profileWindow, true, &profileStart, &profilePending);
+        require(profileWindow.starts == 51u && profileWindow.irq2 == 51u && profileWindow.irq3 == 51u &&
+                    profileWindow.irqOrder.size() == 102u,
+                "50-field profile window lost or duplicated a PAL field/IRQ");
+        for (size_t i = 0; i < profileWindow.irqOrder.size(); ++i)
+            require(profileWindow.irqOrder[i] == ((i & 1u) == 0u ? 2u : 3u),
+                    "50-field profile window changed VBlank IRQ order");
+        require(profilePending.cycle - profileStart.cycle == 51u * kPalPeriodCycles &&
+                    profilePending.hostNanoseconds - profileStart.hostNanoseconds == 1'020'000'000,
+                "50-field profile window changed PAL timing or successor deadline");
+#if DRAKENGARD_SCHEDULER_TEST_HOOKS
+        checkInsertionsMatchDeliveries(52u, 51u);
+#endif
+
+        EnvRestore::set("DRAKENGARD_PAL_REBASE_CREDIT", "1");
+        auto creditRuntime = std::make_unique<PS2Runtime>();
+        std::vector<uint8_t> creditRdram(PS2_RAM_SIZE, 0u);
+        RunState credit;
+        credit.stopAfterEnds = 51u;
+        credit.makeSecondStartLate = true;
+        SchedulerTestDeadlineSnapshot creditStart{};
+        SchedulerTestDeadlineSnapshot creditPending{};
+#if DRAKENGARD_SCHEDULER_TEST_HOOKS
+        drakengard::schedulerTestDeadlines.clear();
+        drakengard::schedulerTestDeliveries.clear();
+#endif
+        runScheduler(*creditRuntime, creditRdram, credit, true, &creditStart, &creditPending);
+        require(credit.starts == 51u && credit.irq2 == 51u && credit.irq3 == 51u &&
+                    credit.irqOrder.size() == 102u,
+                "PAL rebase credit lost or reordered a start/end IRQ");
+        for (size_t i = 0; i < credit.irqOrder.size(); ++i)
+            require(credit.irqOrder[i] == ((i & 1u) == 0u ? 2u : 3u),
+                    "PAL rebase credit changed VBlank IRQ order");
+        require(creditPending.cycle - creditStart.cycle == 51u * kPalPeriodCycles,
+                "PAL rebase credit changed the guest-cycle deadline");
+        const auto rebasedStartNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            credit.startTimes[2].time_since_epoch()).count();
+        const auto rebasedEndNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            credit.endTimes[2].time_since_epoch()).count();
+        require(rebasedEndNs - rebasedStartNs >= 450'000,
+                "PAL rebase credit scheduled VBlankEnd before hostNow plus its 500 us duration");
+#if DRAKENGARD_SCHEDULER_TEST_HOOKS
+        checkInsertionsMatchDeliveries(52u, 51u);
+        const int64_t nextStartDelayNs = drakengard::schedulerTestDeadlines[2].hostNanoseconds - rebasedStartNs;
+        require(nextStartDelayNs >= 9'000'000 && nextStartDelayNs <= 11'000'000,
+                "PAL rebase credit did not retain exactly 10 ms for the next Start");
+#endif
+
+        auto ntscCreditRuntime = std::make_unique<PS2Runtime>();
+        std::vector<uint8_t> ntscCreditRdram(PS2_RAM_SIZE, 0u);
+        RunState ntscCredit;
+        ntscCredit.stopAfterEnds = 1u;
+        SchedulerTestDeadlineSnapshot ntscCreditStart{};
+        SchedulerTestDeadlineSnapshot ntscCreditPending{};
+        runScheduler(*ntscCreditRuntime, ntscCreditRdram, ntscCredit, false,
+                     &ntscCreditStart, &ntscCreditPending, true, std::chrono::milliseconds(50));
+        require(ntscCredit.starts == 1u && ntscCredit.irqOrder == std::vector<uint32_t>{2u, 3u} &&
+                    ntscCreditPending.cycle - ntscCreditStart.cycle == kDefaultPeriodCycles,
+                "PAL rebase credit changed NTSC cycles or IRQ order");
+        const auto ntscStartNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ntscCredit.startTimes[1].time_since_epoch()).count();
+        const int64_t ntscNextStartDelayNs = ntscCreditPending.hostNanoseconds - ntscStartNs;
+        require(ntscNextStartDelayNs >= 15'000'000 && ntscNextStartDelayNs <= 18'000'000,
+                "PAL rebase credit changed the NTSC host period");
 
         auto lateRuntime = std::make_unique<PS2Runtime>();
         std::vector<uint8_t> lateRdram(PS2_RAM_SIZE, 0u);
@@ -930,6 +1023,7 @@ int main(int argc, char **argv) {
         require(pendingAfterLateRun.hostNanoseconds >= lateRunStartedNs + 20'000'000 &&
                     pendingAfterLateRun.hostNanoseconds <= lateRunFinishedNs + 20'000'000,
                 "Late VBlank did not schedule its successor from the rebased PAL epoch");
+        EnvRestore::set("DRAKENGARD_PAL_REBASE_CREDIT", nullptr);
 #if DRAKENGARD_SCHEDULER_TEST_HOOKS
         checkInsertionsMatchDeliveries(2u, 1u);
 #endif
@@ -943,7 +1037,8 @@ int main(int argc, char **argv) {
         drakengard::schedulerTestDeliveries.clear();
 #endif
         runScheduler(*secondRuntime, secondRdram, secondInstance);
-        require(secondInstance.starts == 1u && secondInstance.irq2 == 1u && secondInstance.irq3 == 1u,
+        require(secondInstance.starts == 1u && secondInstance.irq2 == 1u && secondInstance.irq3 == 1u &&
+                    secondInstance.irqOrder == std::vector<uint32_t>{2u, 3u},
                 "Independent scheduler instance lost or duplicated its first VBlank events");
 #if DRAKENGARD_SCHEDULER_TEST_HOOKS
         checkInsertionsMatchDeliveries(2u, 1u);

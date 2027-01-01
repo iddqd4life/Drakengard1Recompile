@@ -152,6 +152,8 @@ class GsGpuCapture {
     }
 
 public:
+    // GPU owner only for waiting_/capturing_; request flags are atomic.
+    bool pendingOrActive()const noexcept{return requested_.load(std::memory_order_acquire)||markerRequested_.load(std::memory_order_acquire)||waiting_||capturing_;}
     void request() noexcept { requested_.store(true, std::memory_order_release); }
     // The GS owner queues this before submit; index selects the marker, not a command slice.
     void requestAtMarker(size_t index) noexcept {

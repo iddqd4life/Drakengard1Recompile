@@ -32,6 +32,12 @@ bool CdvdRpc::supports(uint32_t sid) {
            sid == 0x80000597u || sid == 0x8000059au || sid == 0x8000059cu;
 }
 
+bool isCdvdStreamStopRequest(uint32_t sid, uint32_t function,
+                             std::span<const uint8_t> arguments) {
+    return sid == 0x80000595u && function == 9 && arguments.size() == 20 &&
+        cdWord(arguments, 3) == 3;
+}
+
 bool CdvdRpc::call(uint32_t sid, uint32_t function, std::span<const uint8_t> arguments,
                    std::span<uint8_t> reply, CdvdHost& host) {
     if (!supports(sid)) return false;

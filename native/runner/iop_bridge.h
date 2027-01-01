@@ -14,6 +14,8 @@ namespace drakengard {
 struct EzSoundAudioStats {
     uint64_t calls{}, uploadCalls{}, decodedFrames{}, decodedSamples{};
     uint64_t nonzeroSamples{}, droppedSamples{}, underruns{};
+    uint64_t function0Requests{}, nonUploadRequests{}, invalidUploadDescriptors{};
+    uint64_t invalidSources{}, readFailures{}, rejectedUploads{}, identicalUploads{};
 };
 std::recursive_mutex& nativeSifBridgeMutex();
 void nativeBridgeSetSif0Receive(bool armed);

@@ -9,6 +9,7 @@
 #include "ee_ipu_dma.h"
 #include "pad_rpc.h"
 #include "ezsound_audio.h"
+#include "ezsound_rpc.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -40,6 +41,18 @@ public:
     void notifySif0ReceiveArmed(bool armed) override;
 };
 
+class SifEeCallerContextScope {
+public:
+    SifEeCallerContextScope(bool enabled, const R5900Context* ctx) : active(enabled) {
+        if (active) setSifEeCallerContext(ctx->pc, getRegU32(ctx,31), getRegU32(ctx,29));
+    }
+    ~SifEeCallerContextScope() { if (active) clearSifEeCallerContext(); }
+    SifEeCallerContextScope(const SifEeCallerContextScope&) = delete;
+    SifEeCallerContextScope& operator=(const SifEeCallerContextScope&) = delete;
+private:
+    bool active;
+};
+
 class Bridge {
 public:
     struct PadSlot { bool open{}; uint32_t area{}; uint8_t modeIndex{1}; uint8_t lock{}; uint32_t frame{}; std::array<uint8_t,6> actDir{}, actAlign{}; };
@@ -56,6 +69,9 @@ public:
     std::function<void(std::array<int32_t,2>)> audioSink;
     std::atomic<bool> audioEnabled{};
     EzSoundAudioProducer ezSoundAudio;
+    std::array<EzSoundVoiceObservation,4> ezSoundVoicePrevious{};
+    std::array<bool,4> ezSoundVoiceSeen{};
+    unsigned ezSoundVoiceLogs{};
     EeIntcStatus intcStatus;
     EeIpu ipu;
     EeIpuDma ipuDma;
@@ -304,6 +320,7 @@ void initializeNativeSif(PS2Runtime& runtime) {
         bridge.eeScratchpad={runtime.memory().getScratchpad(),0x4000u};
         bridge.core.reset(); bridge.chainStream.reset(); bridge.lastSinkArmed=false; bridge.pads={};
         bridge.ezSoundAudio.reset();
+        bridge.ezSoundVoicePrevious={}; bridge.ezSoundVoiceSeen={}; bridge.ezSoundVoiceLogs=0;
         bridge.core.markCommandReceiverReady();
         // Native peer is SIFINIT|CMDINIT|BOOTEND (0x70000), not firmware execution.
         bridge.core.orIopFlags(0x50000u);
@@ -315,6 +332,7 @@ void resetNativeSifForReboot() {
     std::lock_guard lock(nativeSifBridgeMutex()); bridge.core.reset(); bridge.core.markCommandReceiverReady(); bridge.core.orIopFlags(0x50000u);
     bridge.core.startSifReceive(bridge.sink);
     bridge.chainStream.reset(); bridge.pads={}; bridge.ezSoundAudio.reset();
+    bridge.ezSoundVoicePrevious={}; bridge.ezSoundVoiceSeen={}; bridge.ezSoundVoiceLogs=0;
 }
 void deliverNativeSif0Reply(uint32_t address,const uint8_t* data,size_t size,bool raiseInterrupt) {
     std::lock_guard lock(nativeSifBridgeMutex());
@@ -350,8 +368,14 @@ bool invokeNativeSifSyscall(uint8_t*, R5900Context* ctx, PS2Runtime* runtime, ui
             }
             std::cerr << std::dec << '\n';
         }
-        try { setReturnS32(ctx,static_cast<int32_t>(bridge.core.setDma(getRegU32(ctx,4),getRegU32(ctx,5),bridge.sink))); }
-        catch (const StrictDeviceError&) { throw; } catch (const std::exception& e) { throw StrictDeviceError(e.what()); }
+        SifEeCallerContextScope callerContext(bridge.ipuTraceEnabled, ctx);
+        try {
+            setReturnS32(ctx,static_cast<int32_t>(bridge.core.setDma(getRegU32(ctx,4),getRegU32(ctx,5),bridge.sink)));
+        } catch (const StrictDeviceError&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw StrictDeviceError(e.what());
+        }
         return true;
     }
     if (number==0x78) { ensureNativeMcservRoutes(bridge.runtime); try { setReturnS32(ctx,static_cast<int32_t>(bridge.core.setDChain(bridge.sink))); }
@@ -372,29 +396,92 @@ void setCooperativeAudioSink(std::function<void(std::array<int32_t,2>)> sink) {
                   << " nonzero_samples=" << audio.nonzeroSamples()
                   << " active_streams=" << audio.activeStreams()
                   << " dropped_samples=" << audio.droppedSamples()
-                  << " underruns=" << audio.underruns() << '\n';
+                  << " underruns=" << audio.underruns()
+                  << " function0_requests=" << audio.function0Requests()
+                  << " non_upload_requests=" << audio.nonUploadRequests()
+                  << " invalid_upload_descriptors=" << audio.invalidUploadDescriptors()
+                  << " invalid_sources=" << audio.invalidSources()
+                  << " read_failures=" << audio.readFailures()
+                  << " rejected_uploads=" << audio.rejectedUploads()
+                  << " identical_uploads=" << audio.identicalUploads() << '\n';
     }
     bridge.audioSink=std::move(sink);
     bridge.audioEnabled.store(bool(bridge.audioSink),std::memory_order_release);
 }
 void observeEzSoundRpc(uint32_t function, std::span<const uint8_t> request) {
-    if (!bridge.audioEnabled.load(std::memory_order_acquire)) return;
+    const char* probeSetting=std::getenv("DRAKENGARD_AUDIO_PROBE");
+    const bool voiceProbe=probeSetting && std::strcmp(probeSetting,"1")==0;
+    if (!voiceProbe && !bridge.audioEnabled.load(std::memory_order_acquire)) return;
     std::lock_guard lock(nativeSifBridgeMutex());
-    if (!bridge.audioSink) return;
-    bridge.ezSoundAudio.noteRpcCall();
-    if (function != 0 || request.size() < 0x14 || !bridge.runtime) return;
+    const bool audioActive=bridge.audioEnabled.load(std::memory_order_acquire) && bool(bridge.audioSink);
+    if (!voiceProbe && !audioActive) return;
+    if (audioActive) bridge.ezSoundAudio.noteRpcCall();
+    if (function != 0) return;
+    if (voiceProbe && request.size()==0x2000) {
+        for (size_t slot=0;slot<4;++slot) {
+            EzSoundVoiceRecord record;
+            if (!parseEzSoundVoiceRecord(request,slot,record)) continue;
+            EzSoundVoiceObservation observation{record,false,false};
+            if (!record.bufferSize) {
+                observation.probeAvailable=true;
+            } else if (bridge.runtime) {
+                const size_t probeSize=std::min<size_t>(16,record.bufferSize);
+                const std::array<size_t,2> offsets{0,(record.bufferSize-probeSize)/2};
+                std::array<uint8_t,16> sample{};
+                observation.probeAvailable=true;
+                for (size_t offset : offsets) {
+                    if (!bridge.runtime->readIopMemory(
+                            record.source+static_cast<uint32_t>(offset),sample.data(),probeSize)) {
+                        observation.probeAvailable=false;
+                        break;
+                    }
+                    observation.dataNonzero |= std::any_of(
+                        sample.begin(),sample.begin()+static_cast<std::ptrdiff_t>(probeSize),
+                        [](uint8_t byte) { return byte!=0; });
+                }
+            }
+            if (bridge.ezSoundVoiceSeen[slot] &&
+                bridge.ezSoundVoicePrevious[slot]==observation) continue;
+            bridge.ezSoundVoiceSeen[slot]=true;
+            bridge.ezSoundVoicePrevious[slot]=observation;
+            if (bridge.ezSoundVoiceLogs>=64) continue;
+            ++bridge.ezSoundVoiceLogs;
+            std::cerr << "[ezsound-voice] slot=" << slot << " rawState=" << record.rawState
+                      << " core=" << record.core << " voice=" << record.voice << " pitch=0x"
+                      << std::hex << record.pitch << " L=0x" << record.volumeLeft << " R=0x"
+                      << record.volumeRight << " SSA=0x" << record.ssa << std::dec
+                      << " data_nonzero=" << (observation.probeAvailable
+                          ? (observation.dataNonzero ? 1 : 0) : -1) << '\n';
+        }
+    }
+    if (!audioActive) return;
     EzSoundUpload upload;
-    if (!parseEzSoundUpload(request,upload) || upload.source>0x02000000u ||
-        upload.size>0x02000000u-upload.source) return;
+    const auto result = parseEzSoundUpload(request,upload);
+    bridge.ezSoundAudio.noteUploadRequest(result);
+    if (result != EzSoundUploadResult::Valid) return;
+    if (upload.source>0x02000000u || upload.size>0x02000000u-upload.source) {
+        bridge.ezSoundAudio.noteInvalidSource();
+        return;
+    }
+    if (!bridge.runtime) {
+        bridge.ezSoundAudio.noteReadFailure();
+        return;
+    }
     std::array<uint8_t,0x10000> bytes{};
-    if (!bridge.runtime->readIopMemory(upload.source,bytes.data(),upload.size)) return;
-    bridge.ezSoundAudio.upload(upload.state,upload.destination,{bytes.data(),upload.size});
+    if (!bridge.runtime->readIopMemory(upload.source,bytes.data(),upload.size)) {
+        bridge.ezSoundAudio.noteReadFailure();
+        return;
+    }
+    if (!bridge.ezSoundAudio.upload(upload.state,upload.destination,{bytes.data(),upload.size}))
+        bridge.ezSoundAudio.noteRejectedUpload();
 }
 EzSoundAudioStats getEzSoundAudioStats() {
     std::lock_guard lock(nativeSifBridgeMutex());
     const auto& audio=bridge.ezSoundAudio;
     return {audio.calls(),audio.uploadCalls(),audio.decodedFrames(),audio.decodedSamples(),
-            audio.nonzeroSamples(),audio.droppedSamples(),audio.underruns()};
+            audio.nonzeroSamples(),audio.droppedSamples(),audio.underruns(),
+            audio.function0Requests(),audio.nonUploadRequests(),audio.invalidUploadDescriptors(),
+            audio.invalidSources(),audio.readFailures(),audio.rejectedUploads(),audio.identicalUploads()};
 }
 bool advanceFirmwareIopWhileEeIdle() { return false; }
 void advanceFirmwareIopForEeCycles(uint64_t cycles) {

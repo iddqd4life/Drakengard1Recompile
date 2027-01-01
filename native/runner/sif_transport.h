@@ -4,6 +4,8 @@
 
 namespace drakengard {
 void processSifTransfer(PS2Runtime* runtime, uint8_t* ram, const ps2x::iop::SifTransfer& transfer);
+void setSifEeCallerContext(uint32_t pc, uint32_t ra, uint32_t sp);
+void clearSifEeCallerContext();
 bool takeSifReplyInterrupt(PS2Runtime* runtime);
 void resetSifChannel(PS2Runtime* runtime);
 void stopSifReceive(PS2Runtime* runtime);

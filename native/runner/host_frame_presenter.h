@@ -2,17 +2,10 @@
 
 #include "raylib.h"
 #include "rlgl.h"
+#include "host_picture_fit.h"
 #include <algorithm>
 
 namespace drakengard {
-
-inline Rectangle fitGamePicture(float width, float height) {
-    constexpr float aspect = 16.0f / 9.0f;
-    const float pictureWidth = std::min(width, height * aspect);
-    const float pictureHeight = pictureWidth / aspect;
-    return {(width - pictureWidth) * 0.5f, (height - pictureHeight) * 0.5f,
-            pictureWidth, pictureHeight};
-}
 
 inline void sizeGameWindow() {
     if (IsWindowState(FLAG_WINDOW_HIDDEN)) return;
@@ -20,7 +13,7 @@ inline void sizeGameWindow() {
     const int width = GetMonitorWidth(monitor);
     const int height = GetMonitorHeight(monitor);
     if (width <= 0 || height <= 0) return;
-    const auto picture = fitGamePicture(std::min(1280.0f, width * 0.85f), height * 0.85f);
+    const auto picture = fitGamePicture(std::min(1280.0f, width * 0.85f), height * 0.85f, false);
     const auto monitorOrigin = GetMonitorPosition(monitor);
     SetWindowSize(static_cast<int>(picture.width), static_cast<int>(picture.height));
     SetWindowPosition(static_cast<int>(monitorOrigin.x + (width - picture.width) * 0.5f),

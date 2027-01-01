@@ -68,7 +68,7 @@ void GSCpuBackend::ReleaseCpuBacking(void* object)
 }
 bool GSCpuBackend::CanQueueCpuCommand() const
 {
-    return drakengard::GsCpuDrawFifo::requested() && drakengard::gsFrameReplayCapture.ownsVBlank(this)
+    return !drakengard::gsBlurBackendReceiptEnabled() && !drakengard::gsNativePreparedTraceEnabled() && drakengard::GsCpuDrawFifo::requested() && drakengard::gsFrameReplayCapture.ownsVBlank(this)
         && !drakengard::GsTextureSnapshotScope::active && !drakengard::gsFragmentProbe
         && !drakengard::caimVifTrace.capturesCurrentGifDraw();
 }

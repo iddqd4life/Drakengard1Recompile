@@ -47,6 +47,7 @@
 // differences if the replayed run produced any.
 
 #include "runtime/ps2_vu1.h"
+#include "vu_producer_profile.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -111,6 +112,7 @@ namespace drakengard
     {
         if (!data || size == 0u)
             return;
+        vuProducerObserveKick(size);
         std::lock_guard<std::mutex> lock(vu1TracePacketMutex());
         Vu1TracePacketSink *sink = vu1TraceActiveSink();
         if (!sink)

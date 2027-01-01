@@ -88,6 +88,12 @@ function(drakengard_prepare_vu_writeback_header upstream_root header_dir)
         "    void execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t upperInstr);\n"
         "    bool execLowerFast(uint32_t instr, uint8_t *vuData, uint32_t dataSize);\n    void execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t upperInstr);\n"
         "micro VU fast lower declaration")
+    drakengard_replace_pinned(header
+        "    void advanceTo(uint64_t targetCycle);\n"
+        "    void advanceTo(uint64_t targetCycle);\n    bool tryBulkXgkickPayload(uint64_t availableCycles);\n"
+        "VU1 opt-in bulk XGKICK declaration")
+    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/vu_decode_bank_cache.cmake")
+    drakengard_adapt_vu_bank_cache_header(header)
     file(CONFIGURE OUTPUT "${header_dir}/runtime/ps2_vu1.h" CONTENT "${header}" @ONLY)
 endfunction()
 

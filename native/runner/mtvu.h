@@ -27,6 +27,8 @@ inline bool mtvuEnvHasPath(const char* name) noexcept {
 }
 
 inline const char* mtvuDiagnosticFallback() noexcept {
+    if (mtvuEnvIsOne("DRAKENGARD_NATIVE_TERRAIN_VIF_LINEAGE")&&!terrainPath1AdmissionEnabled())return "DRAKENGARD_NATIVE_TERRAIN_VIF_LINEAGE";
+    if (mtvuEnvHasPath("DRAKENGARD_VU1_LIVENESS_TRACE"))return "DRAKENGARD_VU1_LIVENESS_TRACE";
     if (mtvuEnvHasPath("DRAKENGARD_CAIM_VIF_TRACE"))
         return "DRAKENGARD_CAIM_VIF_TRACE";
     if (mtvuEnvHasPath("DRAKENGARD_MICRO_VF0_TRACE"))
@@ -39,6 +41,7 @@ inline const char* mtvuDiagnosticFallback() noexcept {
 }
 
 inline const char* vif1DiagnosticFallback() noexcept {
+    if(mtvuEnvIsOne("DRAKENGARD_NATIVE_TERRAIN_VIF_LINEAGE"))return "DRAKENGARD_NATIVE_TERRAIN_VIF_LINEAGE";
     if (const char* fallback = mtvuDiagnosticFallback())
         return fallback;
     if (mtvuEnvHasPath("DRAKENGARD_PATH1_CAPTURE_OUTPUT"))
@@ -82,7 +85,7 @@ inline bool mtvuRequested() noexcept {
             std::fprintf(stderr, "[mtvu] enabled=0 fallback=DRAKENGARD_VIF1_THREAD\n");
             return false;
         }
-        const char* fallback = requested ? mtvuDiagnosticFallback() : nullptr;
+        const char* fallback = requested ? (mtvuEnvIsOne("DRAKENGARD_VU1_PRODUCER_PROFILE") ? "DRAKENGARD_VU1_PRODUCER_PROFILE" : mtvuDiagnosticFallback()) : nullptr;
         if (fallback)
             std::fprintf(stderr, "[mtvu] enabled=0 diagnostic fallback=%s\n", fallback);
         else
@@ -147,8 +150,10 @@ inline void mtvuRecord(uint64_t kicks, uint64_t bytes, uint64_t wallNs, uint64_t
 
 template<class Memory, class Run>
 void runMtvu(Memory& memory, Run&& execute) {
+    const auto request=terrain_path1::request;
     if (!mtvuRequested()) {
-        std::forward<Run>(execute)();
+        if(terrainPath1AdmissionEnabled()){terrain_path1::ProducerScope scope(request.run,request.water);std::forward<Run>(execute)();}
+        else std::forward<Run>(execute)();
         return;
     }
 
@@ -157,8 +162,7 @@ void runMtvu(Memory& memory, Run&& execute) {
     const auto started = collect ? Clock::now() : Clock::time_point{};
     uint64_t kicks = 0, bytes = 0, ownerSubmitNs = 0;
 
-    mtvuWorker().run(std::forward<Run>(execute),
-        [&memory, &kicks, &bytes, &ownerSubmitNs, collect]
+    auto consume=[&memory, &kicks, &bytes, &ownerSubmitNs, collect]
         (const uint8_t* data, uint32_t size, GsKickOrigin origin) {
             const MtvuRoundingScope rounding;
             const auto submitStarted = collect ? Clock::now() : Clock::time_point{};
@@ -172,7 +176,9 @@ void runMtvu(Memory& memory, Run&& execute) {
                 ownerSubmitNs += static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - submitStarted).count());
             }
-        });
+        };
+    if(terrainPath1AdmissionEnabled()){auto scoped=[&execute,request]{terrain_path1::ProducerScope scope(request.run,request.water);std::forward<Run>(execute)();};mtvuWorker().run(scoped,consume);}
+    else mtvuWorker().run(std::forward<Run>(execute),consume);
 
     if (collect) {
         const auto wallNs = static_cast<uint64_t>(

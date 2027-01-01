@@ -88,3 +88,16 @@ bool verifyEuropeElf(const char* path) {
 bool verifyEuropeIso(const char* path) {
     return verifyHash(path, LocalIsoSha256);
 }
+
+// SHA-256 of exact bytes already read into an immutable native resource.
+bool verifyBytesSha256(std::span<const uint8_t> bytes,std::string_view expected) noexcept {
+    if(expected.size()!=64||bytes.empty()||bytes.size()>64u*1024u*1024u)return false;
+    std::array<uint8_t,32> digest{};
+#ifdef _WIN32
+    HashHandles h;
+    if(BCryptOpenAlgorithmProvider(&h.algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0||BCryptCreateHash(h.algorithm,&h.hash,nullptr,0,nullptr,0,0)<0||BCryptHashData(h.hash,const_cast<PUCHAR>(bytes.data()),static_cast<ULONG>(bytes.size()),0)<0||BCryptFinishHash(h.hash,digest.data(),32,0)<0)return false;
+#else
+    unsigned n=0;if(EVP_Digest(bytes.data(),bytes.size(),digest.data(),&n,EVP_sha256(),nullptr)!=1||n!=32)return false;
+#endif
+    constexpr char hex[]="0123456789abcdef";for(size_t i=0;i<digest.size();++i)if(expected[2*i]!=hex[digest[i]>>4]||expected[2*i+1]!=hex[digest[i]&15])return false;return true;
+}

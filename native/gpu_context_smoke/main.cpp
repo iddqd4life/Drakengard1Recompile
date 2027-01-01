@@ -1,8 +1,4 @@
-#ifdef _WIN32
-#include "gs_gpu_wgl.h"
-#else
-#include "gs_gpu_glx.h"
-#endif
+#include "gs_gpu_context.h"
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>

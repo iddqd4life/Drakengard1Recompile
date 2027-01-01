@@ -1,4 +1,5 @@
 #include "gs_gpu_context.h"
+#include "native_terrain_raster_preflight.h"
 #include "perf_state.h"
 #include "ps2_runtime.h"
 #include "verify_input.h"
@@ -15,6 +16,7 @@
 #include "runtime/ee_scheduler.h"
 #include "ee_write_watch.h"
 #include "native_save_dir.h"
+#include "native_gs_experimental_gate.h"
 #include "reference_trace.h"
 #include <exception>
 #include <iostream>
@@ -52,6 +54,14 @@ struct SilentAudioProbe {
                   << " decoded_samples=" << stats.decodedSamples
                   << " dropped=" << stats.droppedSamples
                   << " underruns=" << stats.underruns
+                  << " function0_requests=" << stats.function0Requests
+                  << " non_upload_requests=" << stats.nonUploadRequests
+                  << " invalid_upload_descriptors=" << stats.invalidUploadDescriptors
+                  << " invalid_sources=" << stats.invalidSources
+                  << " read_failures=" << stats.readFailures
+                  << " rejected_uploads=" << stats.rejectedUploads
+                  << " upload_calls=" << stats.uploadCalls
+                  << " identical_uploads=" << stats.identicalUploads
                   << " first_nonzero_frame=" << firstNonzeroFrame << '\n';
     }
     ~SilentAudioProbe() {
@@ -446,6 +456,17 @@ int main(int argc, char** argv) {
 
         PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();
         paths.cdImage = isoPath;
+        if (drakengard::nativeGsExperimentalRequested()) {
+            // Fail-stop raster omission is a headless, copied-save experiment only.
+            const auto one=[](const char* key){const char* value=std::getenv(key);return value&&std::string_view(value)=="1";};
+            const auto cwd=std::filesystem::weakly_canonical(std::filesystem::current_path());
+            const auto save=std::filesystem::weakly_canonical(*nativeSaveDir);
+            const auto* control=std::getenv("DRAKENGARD_PAD_CONTROL");
+            if(iniMode||!one("DRAKENGARD_NATIVE_GS_PRIVATE_SAVE_COPY")||!one("DRAKENGARD_DIAGNOSTIC_HIDDEN")||!control||!*control||
+               !cwd.filename().string().starts_with("native-battlefield-")||cwd.parent_path().filename()!="work"||
+               !samePath(save,cwd/"saves")||!samePath(save.parent_path(),cwd))
+                throw std::runtime_error("Experimental GS omission requires a private hidden battlefield run and copied saves");
+        }
         auto nativeSaves = std::make_unique<drakengard::NativeSaveFiles>(*nativeSaveDir, nativeSlot);
         paths.mcRoot = nativeSaves->stagingRoot();
         std::cerr << "[native-saves] saves=" << nativeSaves->savesDirectory()
@@ -454,6 +475,13 @@ int main(int argc, char** argv) {
                   << " staging=" << paths.mcRoot << '\n';
         PS2Runtime::setIoPaths(paths);
         auto runtime = std::make_unique<PS2Runtime>();
+        struct ExperimentalStopRegistration {
+            explicit ExperimentalStopRegistration(PS2Runtime* owner) {
+                if(drakengard::nativeGsExperimentalRequested())
+                    drakengard::nativeGsExperimentalInstallStop(owner,[](void* p) noexcept {if(p)static_cast<PS2Runtime*>(p)->requestStop();});
+            }
+            ~ExperimentalStopRegistration(){if(drakengard::nativeGsExperimentalRequested())drakengard::nativeGsExperimentalInstallStop(nullptr,nullptr);}
+        } experimentalStop(runtime.get());
         struct Diagnostics {
             unsigned frames{};
             GuestFrameCapture capture;
@@ -467,7 +495,7 @@ int main(int argc, char** argv) {
                 drakengard::testMenuDrawOverlay();
                 pollVirtualPadInput();
                 pollDirectMouseCapture();
-                state.capture.observe(rt.gs());
+                if (!drakengard::nativeGsExperimentalTainted() && !drakengard::nativeGsExperimentalFatal()) state.capture.observe(rt.gs());
                 drakengard::pollGsProductionMetrics();
                 auto& ticks = state.frames;
                 if (++ticks % 120 != 0) return;
@@ -491,6 +519,7 @@ int main(int argc, char** argv) {
         const bool audioProbeRequested=audioProbeSetting && std::string(audioProbeSetting)=="1";
         if (!runtime->initialize("Drakengard PAL RU | experimental")) return 3;
         drakengard::initializeRasterDevice();
+        drakengard::NativeTerrainRasterPreflight terrainRasterPreflight;
         drakengard::initializeNativeSif(*runtime);
         const bool audioProbe=audioProbeRequested && controlled && hostPadWindowHiddenRequested();
         if (audioProbe) {
@@ -532,14 +561,15 @@ int main(int argc, char** argv) {
             releaseDirectMouseCapture();
             drakengard::trace::checkpoint(6);
             drakengard::dumpEeWatchedWrites();
-            try { diagnostics.capture.saveFinal(runtime->gs()); }
+            try { if (!drakengard::nativeGsExperimentalTainted() && !drakengard::nativeGsExperimentalFatal()) diagnostics.capture.saveFinal(runtime->gs()); }
             catch (const std::exception& error) { std::cerr << "Final frame diagnostic failed: " << error.what() << '\n'; }
             throw;
         }
         releaseDirectMouseCapture();
         drakengard::trace::checkpoint(7);
         drakengard::dumpEeWatchedWrites();
-        diagnostics.capture.saveFinal(runtime->gs());
+        if (!drakengard::nativeGsExperimentalTainted() && !drakengard::nativeGsExperimentalFatal()) diagnostics.capture.saveFinal(runtime->gs());
+        if (drakengard::nativeGsExperimentalFatal()) { std::cerr << "[native-gs-experimental] fail-stop: isolated run ended without save or legacy readback\n"; return 6; }
         std::cerr << "Diagnostic run ended; this is not a playable-port acceptance result\n";
         return 5;
     } catch (const std::exception& error) {

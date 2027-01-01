@@ -13,6 +13,9 @@ HARNESS = r"""
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 struct GS {};
 std::mutex mutex;
@@ -45,6 +48,9 @@ void processGsGifPacketOnWorker(GS* gs, const uint8_t* data, uint32_t sizeBytes)
 }
 
 int main() {
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#endif
     GS gs;
     uint8_t first[] = {1, 8};
     drakengard::enqueueGsGifPacket(&gs, first, sizeof(first));
@@ -79,6 +85,8 @@ int main() {
 
     bool producerStarted = false, producerFinished = false;
     std::thread producer;
+    bool stopStarted = false, stopFinished = false;
+    std::thread stopper;
     {
         drakengard::GsGifWorkerSyncScope sync(&gs);
         producer = std::thread([&] {
@@ -97,12 +105,30 @@ int main() {
         });
         std::unique_lock lock(mutex);
         changed.wait(lock, [&] { return producerStarted; });
-        assert(!changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return producerFinished; }));
+        assert(changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return producerFinished; }));
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        lock.lock();
+        assert((observed == std::vector<uint8_t>{1, 2, 3, 4, 5, 6}));
+        stopper = std::thread([&] {
+            {
+                std::lock_guard stopLock(mutex);
+                stopStarted = true;
+            }
+            changed.notify_all();
+            drakengard::shutdownGsGifWorker(&gs);
+            {
+                std::lock_guard stopLock(mutex);
+                stopFinished = true;
+            }
+            changed.notify_all();
+        });
+        changed.wait(lock, [&] { return stopStarted; });
+        assert(!changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return stopFinished; }));
     }
     producer.join();
-    drakengard::drainGsGifWorker(&gs);
+    stopper.join();
     assert((observed == std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7}));
-    drakengard::shutdownGsGifWorker(&gs);
 }
 """
 
@@ -112,6 +138,9 @@ STRESS_HARNESS = r"""
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 struct GS {};
 std::mutex gate;
@@ -166,6 +195,9 @@ void release() {
     changed.notify_all();
 }
 int main() {
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#endif
     GS gs;
     submit(&gs, 0);
     waitStarted();
@@ -247,7 +279,7 @@ class GifWorkerTests(unittest.TestCase):
                  str(ROOT / "native/runner"), str(cpp), "-o", str(exe)],
                 check=True,
             )
-            subprocess.run([str(exe)], check=True, timeout=60)
+            subprocess.run([str(exe)], check=True, timeout=15)
 
     def test_fifo_copy_reentrant_drain_enqueue_and_failure_delivery(self):
         compiler = find_compiler()

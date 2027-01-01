@@ -8,6 +8,8 @@
 #include "gs_vblank_capture.h"
 #include "capture/gs_rejected_replay.h"
 #include "host_frame_presenter.h"
+#include "native_model_presenter.h"
+#include "native_title_gs_receipt_hook.h"
 #include "native_phase_time.h"
 #include "sampling_profiler.h"
 #include "perf_overlay.h"
@@ -315,6 +317,7 @@ public:
                 presented = GsPresentRate::Observation{mode, hostUploadRequest, hostUploadSource};
             }
         }
+        if(presented&&!liveDrawn)traceNativeTitleHostLatch(hostUploadSource,hostUploadProgressive,hostUploadValid&&hostTextureValid,latchedHostFrameWidth,latchedHostFrameHeight);
         std::optional<uint64_t> tickToCount;
         if (presented) tickToCount = presented->source;
         perfOverlayObservePresented(tickToCount);
@@ -324,7 +327,7 @@ public:
         liveFpsValue().store(static_cast<int>(report->sourceFps + 0.5), std::memory_order_relaxed);
         displayedFps = "FPS: " + fps + "  p95: " +
             (report->frameMsP95 ? std::to_string(static_cast<unsigned>(*report->frameMsP95 + 0.5)) + "ms" : "--");
-        SetWindowTitle(("Drakengard PAL RU | " + fps + " FPS").c_str());
+        SetWindowTitle((nativeSceneContinuousEnabled()?"Drakengard PAL RU | Native preview (GS active) | GS "+fps+" FPS":"Drakengard PAL RU | "+fps+" FPS").c_str());
         char p50[32], p95[32], max[32];
         const auto formatMs = [](char* buffer, std::size_t size, std::optional<double> value) {
             if (value) std::snprintf(buffer, size, "%g", *value);
@@ -340,6 +343,7 @@ public:
     }
 
     void release() {
+        releaseNativeModelPreview();
         perfOverlayReset();
         liveFpsValue().store(-1, std::memory_order_relaxed);
         GsVBlankStats capture;

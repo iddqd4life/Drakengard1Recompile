@@ -4,6 +4,9 @@
 #include <cstring>
 #include <memory>
 #include <ostream>
+#include "native_ot_generation_trace.h"
+#include "native_water_physical_source.h"
+#include "native_title_dma_ticket.h"
 
 namespace drakengard {
 struct GsDmaCpuContext {
@@ -12,13 +15,14 @@ struct GsDmaCpuContext {
     std::array<uint32_t,16> stack{};
 };
 inline thread_local GsDmaCpuContext gsDmaCpuContext;
-struct GsDmaSpan { uint32_t offset{}, source{}, bytes{}, tag{}; bool scratch{}; };
+struct GsDmaSpan { uint32_t offset{}, source{}, bytes{}, tag{}; bool scratch{}; NativeOtSourceToken ot{}; WaterDmaStamp water{}; };
 struct GsDmaSource {
     bool active{}, overflow{};
     const void* key{};
     size_t bytes{}, count{};
-    uint32_t tadr{}, chcr{}, currentTag{};
+    uint32_t tadr{}, chcr{}, currentTag{}; NativeOtSourceToken currentOt{}; WaterDmaStamp currentWater{};
     GsDmaCpuContext cpu;
+    std::shared_ptr<const NativeTitleDmaTicket> title;
     std::array<GsDmaSpan,4096> spans{};
 };
 struct GsDmaSourceStore {
@@ -32,15 +36,15 @@ inline std::unique_ptr<GsDmaSourceStore>& gsDmaSourceStore() {
 }
 inline thread_local const GsDmaSource* gsCurrentDmaSource{};
 inline thread_local uint32_t gsCurrentGifDataOffset{};
-inline void beginGsDmaSource(bool enabled,uint32_t tadr,uint32_t chcr) {
+inline void beginGsDmaSource(bool enabled,uint32_t tadr,uint32_t chcr,std::shared_ptr<const NativeTitleDmaTicket> title={}) {
     if (!enabled) return;
     if (!gsDmaSourceStore()) gsDmaSourceStore()=std::make_unique<GsDmaSourceStore>();
     auto& b=gsDmaSourceStore()->builder;
     b.active=true; b.overflow=false; b.count=0; b.bytes=0; b.tadr=tadr; b.chcr=chcr;
-    b.cpu=gsDmaCpuContext;
+    b.cpu=gsDmaCpuContext; b.currentOt={}; b.currentWater={};b.title=std::move(title);
 }
-inline void markGsDmaTag(uint32_t tag) {
-    if (gsDmaSourceStore()) gsDmaSourceStore()->builder.currentTag=tag;
+inline void markGsDmaTag(uint32_t tag,NativeOtSourceToken ot={},WaterDmaStamp water={}) {
+    if (gsDmaSourceStore()) {auto& b=gsDmaSourceStore()->builder;b.currentTag=tag;b.currentOt=ot;b.currentWater=water;}
 }
 inline void appendGsDmaSource(size_t offset,uint32_t source,uint32_t bytes,bool scratch) {
     if (!gsDmaSourceStore()) return;
@@ -48,7 +52,7 @@ inline void appendGsDmaSource(size_t offset,uint32_t source,uint32_t bytes,bool 
     if (!b.active) return;
     b.bytes=offset+bytes;
     if (b.count==b.spans.size() || offset>UINT32_MAX) { b.overflow=true; return; }
-    b.spans[b.count++]={uint32_t(offset),source,bytes,b.currentTag,scratch};
+    b.spans[b.count++]={uint32_t(offset),source,bytes,b.currentTag,scratch,b.currentOt,b.currentWater};
 }
 inline void queueGsDmaSource(const void* key,size_t bytes) {
     if (!gsDmaSourceStore()) return;

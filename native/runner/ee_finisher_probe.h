@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <cstdio>
+#include <chrono>
 
 namespace drakengard {
 
@@ -102,4 +104,23 @@ public:
     }
 };
 inline EeFinisherProbe eeFinisherProbe;
+// Read-only source trace for the player's original sword/finisher state machine.
+// Host input acknowledgments alone cannot prove the guest consumed Triangle
+// inside the original buffered-finisher window.
+inline void observeEeComboWindow(const uint8_t* ram,uint32_t point,uint32_t actor,uint32_t candidate,uint32_t magic,uint32_t timing)noexcept{
+ static const bool enabled=[] {const char* q=std::getenv("DRAKENGARD_EE_COMBO_WINDOW_TRACE");return q&&q[0]=='1'&&q[1]=='\0';}();
+ constexpr uint32_t caim=0x3b05f0u;if(!enabled||!ram||actor!=caim)return;
+ auto word=[&](uint32_t a){uint32_t v{};if(a<=0x1fffffcu)std::memcpy(&v,ram+a,4);return v;};
+ auto half=[&](uint32_t a){uint16_t v{};if(a<=0x1fffffeu)std::memcpy(&v,ram+a,2);return v;};
+ if(word(caim+0x90)!=0x540dc0u||word(0x4fbd30u)!=4u||word(0x3b4f34u)!=0u||word(0x3b4f44u)!=2u)return;
+ const uint32_t state=word(caim+0x2f8),step=word(caim+0x6d0),input=word(caim+0x670),queue=word(caim+0x6dc),code=word(caim+0x6d8),latch=word(caim+0x6e0),chain=word(caim+0x6c8),flags=point==0x17ce24?half(candidate):0u;
+ unsigned slot=0;switch(point){case 0x17c5f4:slot=0;break;case 0x17c9c8:slot=1;break;case 0x17ced8:slot=2;break;case 0x17cf48:slot=3;break;case 0x17ce24:slot=4;break;case 0x17ce90:slot=5;break;case 0x17cf24:slot=6;break;default:return;}
+ // Buffer samples must remain fresh for the host probe; other points only
+ // emit changing authored state. Hard bounds prevent runaway diagnostics.
+ static std::array<std::array<uint32_t,10>,7> previous{};static std::array<unsigned,7> calls{},reports{};
+ const std::array<uint32_t,10> key{state,step,input,queue,code,latch,chain,point==0x17ce24?flags:candidate,magic,word(caim+0x2ec)};
+ const bool changed=key!=previous[slot];previous[slot]=key;const auto n=++calls[slot];if(reports[slot]>=2048||(!changed&&(slot!=2||n%4)))return;++reports[slot];
+ std::fprintf(stderr,"[native-combo-window] pc=%x state=%u step=%u input=%x queue=%u code=%u latch=%u chain=%u candidate=%u magic=%u flags=%x timing=%u us=%llu\n",point,state,step,input,queue,code,latch,chain,point==0x17ce24?0u:candidate,magic,flags,timing,(unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 }

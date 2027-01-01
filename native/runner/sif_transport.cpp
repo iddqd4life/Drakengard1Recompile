@@ -3,6 +3,7 @@
 #include "sif_channel.h"
 #include "fileio_rpc.h"
 #include "cdvd_rpc.h"
+#include "sif_stack_return_candidates.h"
 #include "iop_bridge.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_iop_transport.h"
@@ -30,6 +31,8 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <charconv>
+#include <thread>
 
 #if defined(_WIN32)
 #include <process.h>
@@ -44,6 +47,9 @@ static const bool sifTransportVerboseLog = std::getenv("DRAKENGARD_VERBOSE_LOG")
 
 namespace drakengard {
 namespace {
+struct SifEeCallerContext { uint32_t pc{}, ra{}, sp{}; bool valid{}; };
+thread_local SifEeCallerContext sifEeCallerContext;
+
 struct Copy { uint32_t source{}, size{}; std::vector<uint8_t> bytes; };
 enum class Provider { Iop, FileIo, Cdvd, LoadFile, Pad, FileIo2, EzSound };
 constexpr uint32_t EzSoundSid = 0x04649765u;
@@ -61,6 +67,13 @@ public:
         try {
             const char* setting = std::getenv("DRAKENGARD_EZSOUND_DUMP");
             if (!setting || std::strcmp(setting, "1") != 0) return;
+            const char* skipSetting = std::getenv("DRAKENGARD_EZSOUND_DUMP_SKIP");
+            if (skipSetting) {
+                const char* end = skipSetting + std::strlen(skipSetting);
+                const auto parsed = std::from_chars(skipSetting, end, skip_);
+                if (skipSetting == end || parsed.ec != std::errc{} || parsed.ptr != end)
+                    return;
+            }
             std::error_code error;
             const auto directory = std::filesystem::temp_directory_path(error);
             if (error) return;
@@ -76,7 +89,8 @@ public:
             file_.open(path_, std::ios::out | std::ios::trunc);
             if (!file_) return;
             enabled_ = true;
-            file_ << "Bounded private EzSound RPC capture; max_records=128 max_words="
+            file_ << "Bounded private EzSound RPC capture; skip_rpc=" << skip_
+                  << " max_records=128 max_words="
                   << EzSoundDiagnosticWordLimit << '\n';
             std::cerr << "[ezsound-dump] private capture=" << path_.string() << '\n';
             rawPath_ = directory / (stem + "-raw.bin");
@@ -93,7 +107,11 @@ public:
         }
     }
 
-    bool enabled() const { return enabled_ && records_ < 128; }
+    uint64_t nextCaptureOrdinal() noexcept {
+        if (!enabled_ || records_ >= 128) return 0;
+        if (rpcCalls_ != UINT64_MAX) ++rpcCalls_;
+        return rpcCalls_ > skip_ ? rpcCalls_ : 0;
+    }
     bool wantsPointerProbes(uint32_t function, std::span<const uint8_t> request) const {
         if (!rawEnabled_ || function != 0 || rawRecords_ >= 8 || pointerRecords_ >= 4)
             return false;
@@ -103,14 +121,15 @@ public:
                (!haveLastPointerSequence_ || sequence != lastPointerSequence_);
     }
 
-    void record(uint32_t function, uint32_t client, uint32_t eeSource,
+    void record(uint64_t rpcOrdinal, uint32_t function, uint32_t client, uint32_t eeSource,
                 uint32_t receiveAddress, uint32_t sendSize, uint32_t receiveSize,
                 std::span<const uint8_t> request, std::span<const uint8_t> response,
                 std::span<const EzSoundMemoryProbe> probes,
                 uint64_t elapsedUs) noexcept {
-        if (!enabled()) return;
+        if (!enabled_ || records_ >= 128) return;
         try {
-            file_ << "record=" << records_ << " function=0x" << std::hex << function
+            file_ << "record=" << records_ << " rpc_ordinal=" << rpcOrdinal
+                  << " function=0x" << std::hex << function
                   << " client=0x" << client << " ee_payload_source=0x" << eeSource
                   << " ee_response_destination=0x" << receiveAddress
                   << " send=0x" << sendSize << " receive=0x" << receiveSize
@@ -206,6 +225,7 @@ private:
 
     bool enabled_{};
     unsigned records_{};
+    uint64_t rpcCalls_{}, skip_{};
     unsigned function0Summaries_{};
     unsigned rawRecords_{};
     bool rawEnabled_{};
@@ -229,7 +249,10 @@ public:
     SifChannel channel;
     bool interrupt{};
     unsigned replyLogs{}, fileIoOpenLogs{}, fileIoReadLogs{}, fileIoIsoLogs{};
-    unsigned fileIoRpcLogs{}, fileIoCallbackLogs{}, cdvdRpcLogs{};
+    unsigned fileIoRpcLogs{}, fileIoCallbackLogs{}, cdvdRpcLogs{}, cdvdStopTraceLogs{};
+    bool lastCdvdStatValid{};
+    uint32_t lastCdvdStatResult{};
+    EeCdvdStopFields lastCdvdStatFields{};
     unsigned padRpcLogs{}, fileIo2RpcLogs{}, sifCallLogs{}, ezLogs{};
     EzSoundRpcDump ezSoundDump;
     std::unordered_map<uint32_t,unsigned> bindAttempts;
@@ -505,7 +528,8 @@ public:
         }
         bindings.clear(); copies.clear(); loadedModules.clear(); stoppedModules.clear(); bindAttempts.clear(); nextModuleId=1; isoFiles.clear(); sysmemBlocks.clear(); interrupt = false;
         replyLogs=fileIoOpenLogs=fileIoReadLogs=fileIoIsoLogs=fileIoRpcLogs=fileIoCallbackLogs=0;
-        cdvdRpcLogs=padRpcLogs=fileIo2RpcLogs=sifCallLogs=ezLogs=0;
+        cdvdRpcLogs=cdvdStopTraceLogs=padRpcLogs=fileIo2RpcLogs=sifCallLogs=ezLogs=0;
+        lastCdvdStatValid = false;
         resetNativeSifForReboot();
     }
 
@@ -702,6 +726,81 @@ public:
             const auto previousReads = drive->readCount();
             const auto previousSectors = drive->sectorsRead();
             const bool handled = drive->call(binding->sid, function, snapshot, response, *this);
+            if (handled && isEeCdvdStreamStatRequest(binding->sid, function, snapshot)) {
+                lastCdvdStatValid = response.size() >= 4;
+                if (lastCdvdStatValid) {
+                    lastCdvdStatResult = uint32_t(response[0]) |
+                        uint32_t(response[1]) << 8 | uint32_t(response[2]) << 16 |
+                        uint32_t(response[3]) << 24;
+                    lastCdvdStatFields = readEeCdvdStopFields(ram, PS2_RAM_SIZE);
+                }
+            }
+            if (sifEeCallerContext.valid && cdvdStopTraceLogs < 8 &&
+                isCdvdStreamStopRequest(binding->sid, function, snapshot)) {
+                ++cdvdStopTraceLogs;
+                std::array<EeStackReturnCandidate, 12> stackReturns{};
+                const size_t stackReturnCount = ram
+                    ? findEeStackReturnCandidates(
+                          std::span<const uint8_t>(ram, PS2_RAM_SIZE),
+                          sifEeCallerContext.sp,
+                          std::span<const EeCodeRange>(&DrakengardBootExecutableRange, 1),
+                          stackReturns)
+                    : 0;
+                std::cerr << "[cdvd-stream-stop-trace] ee_pc=";
+                std::cerr << "0x" << std::hex << sifEeCallerContext.pc
+                          << " ee_ra=0x" << sifEeCallerContext.ra
+                          << " ee_sp=0x" << sifEeCallerContext.sp
+                          << " host_tid=" << std::this_thread::get_id()
+                          << " handled=" << handled << " stack_returns=";
+                for (size_t i = 0; i < stackReturnCount; ++i) {
+                    if (i) std::cerr << ',';
+                    std::cerr << "+0x" << stackReturns[i].stackOffset
+                              << ":0x" << stackReturns[i].returnPc;
+                }
+                std::cerr << " args=";
+                for (uint8_t byte : snapshot)
+                    std::cerr << std::hex << (byte >> 4) << (byte & 0xf);
+                std::cerr << " reply=";
+                for (size_t i = 0; i < std::min<size_t>(response.size(), 4); ++i) {
+                    const uint8_t byte = response[i];
+                    std::cerr << std::hex << (byte >> 4) << (byte & 0xf);
+                }
+                const auto stopFields = readEeCdvdStopFields(ram, PS2_RAM_SIZE);
+                std::cerr << " ee_fields caller_0x345c48=";
+                if (stopFields.callerField38Valid) std::cerr << "0x" << stopFields.callerField38;
+                else std::cerr << "unavailable";
+                std::cerr << " stream_state_0x48ff00=";
+                if (stopFields.streamStateValid) std::cerr << "0x" << stopFields.streamState;
+                else std::cerr << "unavailable";
+                if (stopFields.callerField38Valid) {
+                    const int32_t counter = static_cast<int32_t>(stopFields.callerField38);
+                    const int32_t scaledCounter = counter / 2;
+                    std::cerr << " threshold_scaled=" << std::dec << scaledCounter
+                              << " below_0x520000=" << (scaledCounter < 0x520000);
+                }
+                std::cerr << " caller_state_0x3465b4=";
+                if (stopFields.callerStateValid) std::cerr << "0x" << std::hex << stopFields.callerState;
+                else std::cerr << "unavailable";
+                std::cerr << " last_stat=";
+                if (lastCdvdStatValid) {
+                    std::cerr << "result:0x" << lastCdvdStatResult
+                              << ",caller_0x345c48=";
+                    if (lastCdvdStatFields.callerField38Valid)
+                        std::cerr << "0x" << lastCdvdStatFields.callerField38;
+                    else std::cerr << "unavailable";
+                    std::cerr << ",stream_state_0x48ff00=";
+                    if (lastCdvdStatFields.streamStateValid)
+                        std::cerr << "0x" << lastCdvdStatFields.streamState;
+                    else std::cerr << "unavailable";
+                    std::cerr << ",caller_state_0x3465b4=";
+                    if (lastCdvdStatFields.callerStateValid)
+                        std::cerr << "0x" << lastCdvdStatFields.callerState;
+                    else std::cerr << "unavailable";
+                } else {
+                    std::cerr << "none";
+                }
+                std::cerr << std::dec << '\n';
+            }
             const unsigned n=cdvdRpcLogs++;
             if (n < 64 || (n & 1023u) == 0)
                 std::cerr << "[cdvd-rpc] sid=0x" << std::hex << binding->sid
@@ -745,7 +844,8 @@ public:
             if (receiveSize > 0x10000u)
                 throw std::runtime_error("Unsupported EzSound receive size");
             std::vector<uint8_t> response(receiveSize,0);
-            const bool capture = ezSoundDump.enabled();
+            const uint64_t rpcOrdinal = ezSoundDump.nextCaptureOrdinal();
+            const bool capture = rpcOrdinal != 0;
             const auto started = capture ? std::chrono::steady_clock::now() :
                                            std::chrono::steady_clock::time_point{};
             if (!handleEzSoundRpc(function,snapshot,response)) {
@@ -764,7 +864,7 @@ public:
                     if (ezSoundDump.wantsPointerProbes(function, snapshot))
                         probes = probeEzSoundPointers(snapshot);
                 } catch (...) {}
-                ezSoundDump.record(function, client, source, receive, sendSize, receiveSize,
+                ezSoundDump.record(rpcOrdinal, function, client, source, receive, sendSize, receiveSize,
                                    snapshot, response, probes, static_cast<uint64_t>(elapsed));
             }
             return true;
@@ -836,6 +936,14 @@ public:
 };
 
 std::unordered_map<PS2Runtime*, std::shared_ptr<RuntimeBackend>> channels;
+}
+
+void setSifEeCallerContext(uint32_t pc, uint32_t ra, uint32_t sp) {
+    sifEeCallerContext = {pc, ra, sp, true};
+}
+
+void clearSifEeCallerContext() {
+    sifEeCallerContext = {};
 }
 
 void processSifTransfer(PS2Runtime* runtime, uint8_t* ram, const ps2x::iop::SifTransfer& transfer) {

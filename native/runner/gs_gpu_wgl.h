@@ -1,5 +1,5 @@
 #pragma once
-// Include once, at the end of the GS backend translation unit. Keep Win32
+// Platform implementation included once by native_host_gl_context.cpp (or standalone legacy tools). Keep Win32
 // declarations and macros out of the public interface and raylib.
 #include "gs_gpu_context.h"
 #include <chrono>
@@ -41,6 +41,7 @@ struct RasterDevice {
     std::mutex jobsMutex;
     std::condition_variable jobsChanged;
     std::deque<Job*> jobs;
+    NativeRasterIdleService idleService; // accessed only on owning raster worker
     std::thread worker;
     bool stopping{};
     bool initializedOk{};
@@ -174,14 +175,20 @@ void initializeRasterDevice() {
         }
         d.jobsChanged.notify_all();
         for (;;) {
-            RasterDevice::Job* job;
+            RasterDevice::Job* job=nullptr;bool service=false,stop=false;
             {
                 std::unique_lock lock(d.jobsMutex);
-                d.jobsChanged.wait(lock, [&] { return d.stopping || !d.jobs.empty(); });
-                if (d.stopping && d.jobs.empty()) break;
-                job = d.jobs.front();
-                d.jobs.pop_front();
+                for(;;){
+                    if(d.stopping&&d.jobs.empty()){stop=true;break;}
+                    const auto now=std::chrono::steady_clock::now();
+                    if(!d.stopping&&d.idleService.due(now)){service=true;break;}
+                    if(!d.jobs.empty()){job=d.jobs.front();d.jobs.pop_front();break;}
+                    if(d.idleService.active())d.jobsChanged.wait_until(lock,d.idleService.next());
+                    else d.jobsChanged.wait(lock);
+                }
             }
+            if(stop)break;
+            if(service){d.idleService.tick(std::chrono::steady_clock::now());continue;}
             try {
                 job->fn(job->context);
             } catch (...) {
@@ -200,6 +207,15 @@ void initializeRasterDevice() {
         d.jobsChanged.wait(lock, [&] { return d.initializedOk || d.initError; });
         if (d.initError) std::rethrow_exception(d.initError);
     }
+}
+bool nativeRasterIdleServiceSupported() noexcept {return true;}
+bool installNativeRasterIdleService(NativeRasterServiceFn f,void* p) noexcept {
+    auto& d=rasterDevice();if(!d.worker.joinable()||std::this_thread::get_id()!=d.worker.get_id())return false;
+    return d.idleService.install(f,p,std::chrono::steady_clock::now());
+}
+bool removeNativeRasterIdleService(NativeRasterServiceFn f,void* p) noexcept {
+    auto& d=rasterDevice();if(!d.worker.joinable()||std::this_thread::get_id()!=d.worker.get_id())return false;
+    return d.idleService.remove(f,p);
 }
 void runOnRasterThread(void (*fn)(void*), void* context) {
     auto& d = rasterDevice();

@@ -270,6 +270,7 @@ drakengard_replace_pinned(graphics_clut_measured
     };
     if (drakengard::gsProducerVBlankTick) {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (drakengard::nativeGsExperimentalTainted() || drakengard::nativeGsExperimentalFatal()) { drakengard::nativeGsExperimentalFail("legacy VBlank snapshot after omission"); return {}; }
         if (m_vram && m_vramSize)
             capture.closeVBlank(this, request, {m_vram, m_vramSize}, displayConfigured());
         return {};
@@ -281,6 +282,7 @@ drakengard_replace_pinned(graphics_clut_measured
     else if (capture.active() && !capture.vblankActive())
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (drakengard::nativeGsExperimentalTainted() || drakengard::nativeGsExperimentalFatal()) { drakengard::nativeGsExperimentalFail("legacy replay snapshot after omission"); return {}; }
         snapshot.clear();
         if (m_vram && m_vramSize)
         {
@@ -647,9 +649,17 @@ drakengard_replace_pinned(graphics_clut_measured
             return value && *value;
         }();
         static const bool frameRateTrace = std::getenv("DRAKENGARD_FRAME_RATE_TRACE") != nullptr;
-        if (frameOutput || drakengard::gsMetricPath() || frameRateTrace ||
+        if ((frameOutput && !drakengard::gsDiagnosticReferenceCaptureStopped()) || drakengard::gsMetricPath() || frameRateTrace ||
             drakengard::gsFieldCaptureEnabled())
             optionalPixels = &result.pixels;
+        std::unique_lock<std::mutex> nativeExperimentalPresentLock(m_mutex, std::defer_lock);
+        if (drakengard::nativeGsExperimentalRequested()) {
+            nativeExperimentalPresentLock.lock();
+            if (drakengard::nativeGsExperimentalTainted() || drakengard::nativeGsExperimentalFatal()) {
+                drakengard::nativeGsExperimentalFail("legacy progressive present after omission");
+                return {};
+            }
+        }
         const bool presented = drakengard::gpuBridge.presentProgressiveSnapshot(this, source.frame,
                 source.sourceFbp, source.sourceFbw, source.width, source.height,
                 drakengard::progressiveTargetTexture, optionalPixels);
@@ -660,8 +670,12 @@ drakengard_replace_pinned(graphics_clut_measured
     "GS direct GPU progressive presentation gate")
 include("${CMAKE_CURRENT_LIST_DIR}/gs_latch_profile.cmake")
 drakengard_profile_scanout(graphics_clut_measured)
+if(DRAKENGARD_HARD_NATIVE_GRAPHICS)
+    include("${CMAKE_CURRENT_LIST_DIR}/hard_native_raster.cmake")
+    drakengard_strip_legacy_cpu_raster(graphics_clut_measured)
+endif()
 file(CONFIGURE OUTPUT "${graphics_file}"
-    CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_field_diagnostic.h\"\n#include \"gs_bilinear.h\"\n#include \"gs_scanout.h\"\n#include \"gs_vblank_capture.h\"\n#include \"gs_cpu_fastpath.h\"\n#include \"gs_scanout_fast.h\"\n#include \"gs_cpu_rows.h\"\n#include \"gs_gouraud_uv.h\"\n#include \"capture/gs_color_diagnostic.h\"\n${graphics_clut_measured}" @ONLY)
+    CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_field_diagnostic.h\"\n#include \"gs_bilinear.h\"\n#include \"gs_scanout.h\"\n#include \"gs_vblank_capture.h\"\n#include \"gs_cpu_fastpath.h\"\n#include \"gs_scanout_fast.h\"\n#include \"gs_cpu_rows.h\"\n#include \"gs_gouraud_uv.h\"\n#include \"capture/gs_color_diagnostic.h\"\n#include \"capture/gs_capture_stop_gate.h\"\n${graphics_clut_measured}" @ONLY)
 set_source_files_properties("${graphics_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/gs")
 get_target_property(runtime_sources ps2_runtime SOURCES)
@@ -690,8 +704,8 @@ function(drakengard_drain_gs_frontend_method source_var method)
 endfunction()
 
 file(READ "${CMAKE_SOURCE_DIR}/ps2xRuntime/include/runtime/gs/gs_frontend.h" gs_frontend_decl)
-drakengard_replace_pinned(gs_frontend_decl "#include <vector>"
-    "#include <vector>\n#include \"${REPO_ROOT}/native/runner/gs_gif_worker.h\"" "GS GIF worker declaration include")
+# Keep volatile GIF worker implementation and native capture policy out of
+# the forced GS declaration/PCH shared by all translated EE functions.
 drakengard_replace_pinned(gs_frontend_decl
     "#include \"runtime/gs/gs_backend.h\""
     [=[#include "runtime/gs/gs_backend.h"
@@ -705,16 +719,16 @@ drakengard_replace_pinned(gs_frontend_decl
     "GS progressive tracker member")
 drakengard_replace_pinned(gs_frontend_decl "    ~GS() = default;" "    ~GS();" "GS GIF worker destructor declaration")
 drakengard_replace_pinned(gs_frontend_decl
-    "        return m_ctx[(index != 0) ? 1 : 0].frame;"
-    "        drakengard::GsGifWorkerSyncScope gifSync(this);\n        return m_ctx[(index != 0) ? 1 : 0].frame;"
+    "    const GSFrameReg &getContextFrame(int index) const\n    {\n        return m_ctx[(index != 0) ? 1 : 0].frame;\n    }"
+    "    const GSFrameReg &getContextFrame(int index) const;"
     "GS context frame drain")
 drakengard_replace_pinned(gs_frontend_decl
     "    uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }"
-    "    uint64_t nativeImageUploadCount() const { drakengard::GsGifWorkerSyncScope gifSync(this); return m_nativeImageUploadCount; }"
+    "    uint64_t nativeImageUploadCount() const;"
     "GS image upload count drain")
 drakengard_replace_pinned(gs_frontend_decl
     "    uint64_t nativePackedGIFPacketCount() const { return m_nativePackedGIFPacketCount; }"
-    "    uint64_t nativePackedGIFPacketCount() const { drakengard::GsGifWorkerSyncScope gifSync(this); return m_nativePackedGIFPacketCount; }"
+    "    uint64_t nativePackedGIFPacketCount() const;"
     "GS packed GIF count drain")
 set(gs_frontend_header "${gs_backend_include}/runtime/gs/gs_frontend.h")
 file(CONFIGURE OUTPUT "${gs_frontend_header}" CONTENT "${gs_frontend_decl}" @ONLY)
@@ -728,10 +742,29 @@ drakengard_enable_gif_image2_frontend(frontend_source)
 drakengard_replace_pinned(frontend_source "${gs_pinned_decl}" "${gs_owned_decl}" "GS frontend CPU backend include")
 drakengard_replace_pinned(frontend_source
     "void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)\n{"
-    [=[GS::~GS()
+    [=[const GSFrameReg &GS::getContextFrame(int index) const
+{
+    drakengard::GsGifWorkerSyncScope gifSync(this);
+    return m_ctx[(index != 0) ? 1 : 0].frame;
+}
+
+uint64_t GS::nativeImageUploadCount() const
+{
+    drakengard::GsGifWorkerSyncScope gifSync(this);
+    return m_nativeImageUploadCount;
+}
+
+uint64_t GS::nativePackedGIFPacketCount() const
+{
+    drakengard::GsGifWorkerSyncScope gifSync(this);
+    return m_nativePackedGIFPacketCount;
+}
+
+GS::~GS()
 {
     try { drakengard::drainGsGifWorker(this); } catch (...) {}
     try { drakengard::shutdownGsGifWorker(this); } catch (...) {}
+    drakengard::gsOrderedCaptureShutdown(this);
 }
 
 void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
@@ -748,7 +781,7 @@ drakengard_replace_pinned(frontend_source
     "GS progressive tracker ownership")
 drakengard_replace_pinned(frontend_source
     "void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)\n{\n    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);"
-    "void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)\n{\n    const drakengard::GsFeTimeScope feProfile(drakengard::GsFeCat::ProcessGif);\n    const drakengard::GsCpuPhaseScope cpuProcessGif(drakengard::GsCpuPhase::ProcessGifTotal);\n    std::unique_lock<std::recursive_mutex> lock(m_stateMutex, std::defer_lock);\n    { const drakengard::GsFeTimeScope feLock(drakengard::GsFeCat::ProcessLock); const drakengard::GsCpuPhaseScope cpuLock(drakengard::GsCpuPhase::ProcessLock); lock.lock(); }"
+    "void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)\n{\n    drakengard::nativeGsExperimentalRequireHealthy();\n    const drakengard::GsFeTimeScope feProfile(drakengard::GsFeCat::ProcessGif);\n    const drakengard::GsCpuPhaseScope cpuProcessGif(drakengard::GsCpuPhase::ProcessGifTotal);\n    std::unique_lock<std::recursive_mutex> lock(m_stateMutex, std::defer_lock);\n    { const drakengard::GsFeTimeScope feLock(drakengard::GsFeCat::ProcessLock); const drakengard::GsCpuPhaseScope cpuLock(drakengard::GsCpuPhase::ProcessLock); lock.lock(); }"
     "GS frontend processGIFPacket timer and lock")
 drakengard_replace_pinned(frontend_source
     "    const drakengard::GsCpuPhaseScope cpuProcessGif(drakengard::GsCpuPhase::ProcessGifTotal);\n    std::unique_lock<std::recursive_mutex> lock(m_stateMutex, std::defer_lock);"
@@ -756,7 +789,7 @@ drakengard_replace_pinned(frontend_source
     std::optional<drakengard::GsGifWorkerSyncScope> gifSync;
     if (!drakengard::isGsGifWorkerThread(this)) {
         if (drakengard::caimVifTrace.capturesCurrentGifDraw() || drakengard::gsFragmentProbe ||
-            drakengard::gsCurrentDmaSource || drakengard::gsGifPacketContext.id ||
+            drakengard::gsCurrentDmaSource || drakengard::gsGifPacketContext.id || drakengard::gsCaptureMetadataScopeActive() ||
             drakengard::gsPath1CaptureNeedsCopiedIdentity()) {
             gifSync.emplace(this);
         } else {
@@ -773,11 +806,16 @@ drakengard_replace_pinned(frontend_source
     "GS GIF worker callback")
 drakengard_replace_pinned(frontend_source
     "    if (tryProcessNativeImageUploadPacket(data, sizeBytes))\n        return;"
-    "    {\n        if (drakengard::gsGeometryCapture.active()) drakengard::gsGeometryCapture.packet(data,sizeBytes,false);\n        const drakengard::GsCpuPhaseScope cpuImage(drakengard::GsCpuPhase::ImageUpload);\n        if (tryProcessNativeImageUploadPacket(data, sizeBytes))\n            return;\n    }"
+    "    drakengard::NativeTitleGsParserScope titleReceiptScope(this,data,sizeBytes);\n    drakengard::BlurBackendParserScope blurBackendReceipt(data,sizeBytes);\n    drakengard::nativeGsExperimentalRequireHealthy();\n    drakengard::waterPhysicalParserBegin(data,sizeBytes);\n    drakengard::waterCurrentObserveInheritedBeforeTag(m_prmodecont,m_ctx[0].tex1,uint64_t(m_texa.ta0)|(uint64_t(m_texa.aem)<<15)|(uint64_t(m_texa.ta1)<<32),m_scanmsk,m_dthe,m_colclamp,m_ctx[0].fba,m_pabe);\n    drakengard::nativeGsSuppressionObserver.waterParserBegin(data,sizeBytes);\n    {\n        if (drakengard::gsGeometryCapture.active()||drakengard::gsOrderedGeometryEnabled()) drakengard::gsGeometryCapture.packet(data,sizeBytes,false);\n        const drakengard::GsCpuPhaseScope cpuImage(drakengard::GsCpuPhase::ImageUpload);\n        if (tryProcessNativeImageUploadPacket(data, sizeBytes))\n            return;\n    }"
     "GS frontend image upload CPU phase scope")
+# Exact level0 feedback span preflight at real tag entry (not parser entry).
+drakengard_replace_pinned(frontend_source
+    "    while (offset + 16 <= sizeBytes)\n    {\n        uint64_t tagLo = loadLE64(data + offset);"
+    "    while (offset + 16 <= sizeBytes)\n    {\n        blurBackendReceipt.tagBoundary(data,sizeBytes,offset,{m_prmodecont,m_ctx[1].alpha,m_scanmsk,m_dthe,m_ctx[1].fba,m_pabe});\n        drakengard::nativeGsExperimentalRequireHealthy();\n        uint64_t tagLo = loadLE64(data + offset);"
+    "native blur exact tag boundary preflight")
 drakengard_replace_pinned(frontend_source
     "    if (!validatePackedGifPacket(data, sizeBytes))\n        return false;\n\n    const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)"
-    "    if (!validatePackedGifPacket(data, sizeBytes))\n        return false;\n\n    if (drakengard::gsGeometryCapture.active()) drakengard::gsGeometryCapture.packet(data,sizeBytes,true);\n\n    const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)"
+    "    if (!validatePackedGifPacket(data, sizeBytes))\n        return false;\n\n    if (drakengard::gsGeometryCapture.active()||drakengard::gsOrderedGeometryEnabled()) drakengard::gsGeometryCapture.packet(data,sizeBytes,true);\n\n    const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)"
     "GS packed geometry packet capture")
 drakengard_replace_pinned(frontend_source
     "        else if (flg == GIF_FMT_REGLIST)\n        {"
@@ -788,12 +826,16 @@ drakengard_replace_pinned(frontend_source
     "        else if (flg == GIF_FMT_IMAGE || flg == GIF_FMT_IMAGE2)\n        {\n            const drakengard::GsCpuPhaseScope cpuImageData(drakengard::GsCpuPhase::ImageData);\n            uint32_t imageBytes = nloop * 16;\n            if (offset + imageBytes > sizeBytes)\n                imageBytes = sizeBytes - offset;\n            processImageData(data + offset, imageBytes);\n            offset += imageBytes;\n        }"
     "GS frontend image data CPU phase scope")
 drakengard_replace_pinned(frontend_source
+    "            offset += imageBytes;\n        }\n    }\n}"
+    "            offset += imageBytes;\n        }\n    }\n    blurBackendReceipt.finish(offset);\n}"
+    "native blur backend exact parser close")
+drakengard_replace_pinned(frontend_source
     "void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)\n{"
     "void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)\n{\n    const drakengard::GsFeTimeScope feProfile(drakengard::GsFeCat::WritePacked);\n    drakengard::GsFeNotePacked(regDesc);\n    const drakengard::GsCpuPhaseScope cpuWrite(drakengard::GsCpuPhase::WritePacked);"
     "GS frontend writeRegisterPacked timer and descriptor count")
 drakengard_replace_pinned(frontend_source
     "void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)\n{"
-    "void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)\n{\n    const drakengard::GsFeTimeScope feProfile(drakengard::GsFeCat::WriteUnlocked);\n    const drakengard::GsCpuPhaseScope cpuUnlocked(drakengard::GsCpuPhase::WriteUnlocked);\n    drakengard::GsFeNoteUnlocked(regAddr);"
+    "void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)\n{\n    drakengard::nativeGsExperimentalRequireHealthy();\n    const drakengard::GsFeTimeScope feProfile(drakengard::GsFeCat::WriteUnlocked);\n    const drakengard::GsCpuPhaseScope cpuUnlocked(drakengard::GsCpuPhase::WriteUnlocked);\n    drakengard::GsFeNoteUnlocked(regAddr);\n    drakengard::waterPhysicalObserveRegister(regAddr,value);\n    drakengard::nativeGsSuppressionObserver.waterRegisterWrite(regAddr,value);\n    struct WaterRegisterReturn { int exceptions=std::uncaught_exceptions(); ~WaterRegisterReturn(){if(std::uncaught_exceptions()==exceptions)drakengard::nativeGsSuppressionObserver.waterRegisterReturned();} } waterRegisterReturn;"
     "GS frontend writeRegisterUnlocked timer and register count")
 # TEX0/TEX2 with cld 0/6/7 are no-ops in GSCpuBackend::LoadClut; skip the FIFO
 # submit and GPU publish they would otherwise cost on every rewrite.
@@ -807,7 +849,7 @@ drakengard_replace_pinned(frontend_source
     "GS frontend vertexKick timer")
 drakengard_replace_pinned(frontend_source
     "    ++m_vtxCount;\n    ++m_vtxIndex;"
-    "    ++m_vtxCount;\n    if (drakengard::gsGeometryCapture.active()) drakengard::gsGeometryCapture.vertex(drawing,m_vtxCount,m_vtxQueue[(m_vtxCount-1)%kMaxVerts],m_prim,activeContext());\n    ++m_vtxIndex;"
+    "    ++m_vtxCount;\n    if (drakengard::gsGeometryCapture.active()) drakengard::gsGeometryCapture.vertex(drawing,m_vtxCount,m_vtxQueue[(m_vtxCount-1)%kMaxVerts],m_prim,activeContext());\n    drakengard::nativeTitleGsHook.raw(this,drawing,m_vtxQueue[(m_vtxCount-1)%kMaxVerts],m_prim,activeContext());\n    ++m_vtxIndex;"
     "GS vertex geometry capture")
 drakengard_replace_pinned(frontend_source
     "GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const\n{"
@@ -818,6 +860,7 @@ drakengard_replace_pinned(frontend_source
     [=[        GSPrimitiveBatch batch = buildDrawBatch(needed);
         updatePreferredDisplaySourceForDraw(batch);
         const uint64_t gsTick = drakengard::gsGifSubmissionTick ? *drakengard::gsGifSubmissionTick : (m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_acquire) : 0u);
+        drakengard::nativeTitleGsHook.batch(this,batch);
         bool progressiveCompleted = false;
         if (drakengard::gsProgressiveEnabled() && drakengard::useGpuRaster()) {
             if (drakengard::gsFrameReplayCapture.active())
@@ -826,14 +869,16 @@ drakengard_replace_pinned(frontend_source
                 progressiveCompleted = m_progressiveSource->observe(batch, gsTick);
         }
         { const drakengard::GsFeTimeScope feSubmit(drakengard::GsFeCat::BackendSubmit); m_backend->Submit(batch); }
-        if (progressiveCompleted) {
+        if (progressiveCompleted && !drakengard::nativeGsExperimentalTainted()) {
             GSProgressiveSource source{};
             const bool haveSnapshot = m_progressiveSource->completedSnapshot(gsTick, source);
             if (haveSnapshot && !drakengard::gpuBridge.queueProgressiveSnapshot(m_backend.get(), source.frame,
                     source.sourceFbp, source.sourceFbw, source.width, source.height))
                 m_progressiveSource->reset();
-            else if (haveSnapshot)
+            else if (haveSnapshot) {
+                drakengard::nativeTitleGsHook.queued(this,source);
                 drakengard::gsGeometryCapture.marker(source.frame);
+            }
         }
         { const drakengard::GsFeTimeScope feDebug(drakengard::GsFeCat::DebugRecord); recordDrawDebugEventUnlocked(needed); }
         drakengard::GsFeNoteDraw();]=]
@@ -848,6 +893,7 @@ drakengard_replace_pinned(frontend_source
                     m_progressiveSource->observeTransfer(command, gsTick);
                 }
             }
+            drakengard::nativeTitleGsHook.transfer(this,command);
             m_backend->BeginTransfer(command);]=]
     "GS progressive transfer source observation")
 drakengard_replace_pinned(frontend_source
@@ -855,10 +901,20 @@ drakengard_replace_pinned(frontend_source
     [=[void GS::latchHostPresentationFrame()
 {
     if (const auto* tick = drakengard::gsProducerVBlankTick) {
-        // The EE cuts on the actual VBlank, before publishing its tick to the UI.
-        // Keep register selection and backend writes ordered with vertexKick.
+        // Actual EE VBlank, order admitted GIF work before frontend lock.
+        // Outer generated GsGifWorkerSyncScope already fences this GS.
         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
         auto* cpu = dynamic_cast<GSCpuBackend*>(m_backend.get());
+        if(drakengard::gsOrderedGeometryEnabled()) {
+            if(cpu){cpu->DrainCpuCommands(drakengard::Vif1FifoSite::VBlank);
+                auto seed=drakengard::gsOrderedMakeSeed(m_ctx,m_primRegister,m_prmodeRegister,m_prmodecont,m_texa,m_texclut,m_scanmsk,m_dimx,m_dthe,m_colclamp,m_pabe,m_fogR,m_fogG,m_fogB,m_bitbltbuf,m_trxpos,m_trxreg,m_trxdir,unsigned(m_vtxCount));
+                const auto transfer=cpu->GetTransferSnapshot();
+                seed.emplace_back(0x1001,transfer.direction);seed.emplace_back(0x1002,transfer.copiedPixels);seed.emplace_back(0x1003,transfer.totalPixels);seed.emplace_back(0x1004,transfer.x);seed.emplace_back(0x1005,transfer.y);
+                drakengard::gsOrderedCaptureBoundary(this,*tick,seed);
+            }
+            // Capture-only: don't read back VRAM or run legacy scanout here.
+            return; // Ordered diagnostic owns this VBlank; normal UI latch remains separate.
+        }
         if (cpu && m_privRegs) {
             auto request = buildPresentationRequestUnlocked();
             request.vsyncTick = *tick;
@@ -1192,8 +1248,110 @@ foreach(gs_drain_method IN ITEMS
         clearFramebufferContext clearActiveFramebuffer consumeLocalToHostBytes ReadVram WriteVram)
     drakengard_drain_gs_frontend_method(frontend_source "${gs_drain_method}")
 endforeach()
+include("${CMAKE_CURRENT_LIST_DIR}/terrain_path1_admission.cmake")
+drakengard_path1_admission_frontend(frontend_source)
+# Native ownership leaves GIF register and transfer processing intact. Avoid
+# constructing the legacy raster vertices once ownership has been latched.
+get_filename_component(native_scene_mode_header "${CMAKE_CURRENT_LIST_DIR}/../native_scene_mode.h" ABSOLUTE)
+set(vertex_decl "        GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];")
+string(REPLACE "${vertex_decl}" "" native_vertex_remainder "${frontend_source}")
+string(LENGTH "${frontend_source}" native_source_length)
+string(LENGTH "${native_vertex_remainder}" native_remainder_length)
+string(LENGTH "${vertex_decl}" native_decl_length)
+math(EXPR native_vertex_count "(${native_source_length} - ${native_remainder_length}) / ${native_decl_length}")
+if(NOT native_vertex_count EQUAL 8)
+    message(FATAL_ERROR "Pinned GS frontend vertex sites changed")
+endif()
+string(REPLACE "${vertex_decl}" "        if (!drakengard::nativeRenderExclusive()) {\n${vertex_decl}" frontend_source "${frontend_source}")
+foreach(kick IN ITEMS "vertexKick(!adk);" "vertexKick(false);" "vertexKick(regAddr == GS_REG_XYZF2);" "vertexKick(regAddr == GS_REG_XYZ2);")
+    string(REPLACE "        ${kick}" "        }\n        ${kick}" frontend_source "${frontend_source}")
+endforeach()
+drakengard_replace_pinned(frontend_source
+    "    drakengard::nativeTitleGsHook.raw(this,drawing,m_vtxQueue[(m_vtxCount-1)%kMaxVerts],m_prim,activeContext());"
+    "    if (!drakengard::nativeRenderExclusive()) drakengard::nativeTitleGsHook.raw(this,drawing,m_vtxQueue[(m_vtxCount-1)%kMaxVerts],m_prim,activeContext());"
+    "native ownership vertex receipt")
+drakengard_replace_pinned(frontend_source
+    "if (drakengard::gsGeometryCapture.active()) drakengard::gsGeometryCapture.vertex(drawing,m_vtxCount,m_vtxQueue[(m_vtxCount-1)%kMaxVerts],m_prim,activeContext());"
+    "if (!drakengard::nativeRenderExclusive() && drakengard::gsGeometryCapture.active()) drakengard::gsGeometryCapture.vertex(drawing,m_vtxCount,m_vtxQueue[(m_vtxCount-1)%kMaxVerts],m_prim,activeContext());"
+    "native ownership vertex capture")
+drakengard_replace_pinned(frontend_source
+    "        GSPrimitiveBatch batch = buildDrawBatch(needed);"
+    [=[        if (drakengard::nativeRenderExclusive()) {
+            // Hard target reports unresolved ingress; no legacy rendering.
+            drakengard::hardNativeLegacyIngressSource("vertex-kick",unsigned(m_prim.type),unsigned(needed));
+            // Count only completed would-be draws. Log a bounded sample.
+            static std::atomic<unsigned> samples{0};
+            if (samples.load(std::memory_order_relaxed) < 4u) {
+                const unsigned n = samples.fetch_add(1, std::memory_order_relaxed);
+                if (n < 4u) std::fprintf(stderr, "[native-render] legacy draw bypass prim=%u vertices=%d sample=%u\n", unsigned(m_prim.type), needed, n);
+            }
+        } else {
+        GSPrimitiveBatch batch = buildDrawBatch(needed);]=]
+    "native ownership draw bypass")
+drakengard_replace_pinned(frontend_source
+    "        drakengard::GsFeNoteDraw();"
+    "        drakengard::GsFeNoteDraw();\n        }"
+    "native ownership draw bypass close")
+foreach(copy IN ITEMS "m_vtxQueue[0] = m_vtxQueue[1];" "m_vtxQueue[1] = m_vtxQueue[2];")
+    drakengard_replace_pinned(frontend_source "        ${copy}"
+        "        if (!drakengard::nativeRenderExclusive()) ${copy}" "native ownership vertex carry")
+endforeach()
+drakengard_replace_pinned(frontend_source "void GS::latchHostPresentationFrame()\n{"
+    "void GS::latchHostPresentationFrame()\n{\n    if (drakengard::nativeRenderExclusive()) return;"
+    "native ownership legacy latch bypass")
+string(REPLACE "if (drakengard::gsProgressiveEnabled() && drakengard::useGpuRaster())"
+    "if (!drakengard::nativeRenderExclusive() && drakengard::gsProgressiveEnabled() && drakengard::useGpuRaster())"
+    frontend_source "${frontend_source}")
+string(REPLACE "(void)drakengard::fillGsProgressiveRequest(request, *m_progressiveSource);"
+    "if (!drakengard::nativeRenderExclusive()) (void)drakengard::fillGsProgressiveRequest(request, *m_progressiveSource);"
+    frontend_source "${frontend_source}")
+# Complete PACKED pure vertex tags have no intermediate observable GS effect
+# under exclusive ownership. Replay the final loop's attributes in order;
+# summarize only the vertex queue accounting. All other tags use the old path.
+drakengard_replace_pinned(frontend_source
+    [=[            if (offset <= sizeBytes && packedEntries <= (sizeBytes - offset) / 16u)
+            {]=]
+    [=[            if (offset <= sizeBytes && packedEntries <= (sizeBytes - offset) / 16u)
+            {
+#if !(defined(AGRESSIVE_LOGS) && AGRESSIVE_LOGS)
+                if (drakengard::nativeRenderExclusive() && drakengard::nativePackedVertexTagEnabled()) {
+                    const bool observing = !m_debugHistoryPaused ||
+                        drakengard::gsFeProfileEnabled() || drakengard::gsCpuPhaseEnabled ||
+                        drakengard::perfCpuPhaseCaptureRequested().load(std::memory_order_relaxed) ||
+                        drakengard::gsGeometryCapture.active() || drakengard::gsOrderedGeometryEnabled() ||
+                        drakengard::gsPath1CaptureNeedsCopiedIdentity() ||
+                        drakengard::gsCaptureMetadataScopeActive() || drakengard::gsGifPacketContext.id ||
+                        drakengard::gsMetricPath() || drakengard::gsFragmentProbe ||
+                        drakengard::gsCurrentDmaSource || drakengard::caimVifTrace.capturesCurrentGifDraw() ||
+                        drakengard::nativeGsExperimentalRequested();
+                    const auto plan=drakengard::planNativePackedVertexTag(true,observing,
+                        nloop,nreg,tagHi,sizeBytes-offset,unsigned(m_prim.type),m_vtxCount,m_vtxIndex);
+                    if (plan) {
+                        drakengard::hardNativeLegacyIngressSource("packed-vertices",unsigned(m_prim.type),plan.vertices);
+                        const uint32_t last=offset+(nloop-1u)*nreg*16u;
+                        for(uint32_t r=0;r<nreg;++r) {
+                            if (!(plan.finalAttributes & (1u<<r))) continue;
+                            const uint32_t pos=last+r*16u;
+                            writeRegisterPacked(regs[r],loadLE64(data+pos),loadLE64(data+pos+8u));
+                        }
+                        m_vtxCount=plan.pending;
+                        m_vtxIndex=plan.index;
+                        offset+=plan.bytes;
+                        drakengard::gsCurrentGifDataOffset=offset-16u;
+                        static std::atomic<unsigned> samples{0};
+                        if(samples.load(std::memory_order_relaxed)<4u) {
+                            const unsigned n=samples.fetch_add(1,std::memory_order_relaxed);
+                            if(n<4u) std::fprintf(stderr,"[native-render] packed bulk qwords=%u vertices=%u prim=%u pending=%d index=%d\n",
+                                plan.bytes/16u,plan.vertices,unsigned(m_prim.type),m_vtxCount,m_vtxIndex);
+                        }
+                        continue;
+                    }
+                }
+#endif]=]
+    "native ownership pure packed tag bulk processing")
+set(frontend_source "#include \"${native_scene_mode_header}\"\n#include \"hard_native_ingress_source.h\"\n#include \"native_packed_vertex_tag.h\"\n#include <cstdio>\n#include <atomic>\n${frontend_source}")
 file(CONFIGURE OUTPUT "${frontend_file}"
-    CONTENT "#include \"gs_frontend_profile.h\"\n#include \"gs_cpu_phases.h\"\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_gif_worker.h\"\n#include \"gs_gpu_bridge.h\"\n#include \"gs_scanout.h\"\n#include \"gs_vblank_capture.h\"\n${frontend_source}" @ONLY)
+    CONTENT "#include \"gs_frontend_profile.h\"\n#include \"gs_cpu_phases.h\"\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_gif_worker.h\"\n#include \"native_gs_experimental_gate.h\"\n#include \"gs_gpu_bridge.h\"\n#include \"gs_scanout.h\"\n#include \"gs_vblank_capture.h\"\n#include \"native_blur_backend_capture_scope.h\"\n#include \"native_water_backend_trace.h\"\n#include \"native_gs_suppression_observer.h\"\n#include <exception>\n#include \"native_title_gs_receipt_hook.h\"\n${frontend_source}" @ONLY)
 set_source_files_properties("${frontend_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/gs")
 get_target_property(runtime_sources ps2_runtime SOURCES)
@@ -1209,15 +1367,15 @@ drakengard_replace_pinned(arbiter_source
     "GIF arbiter submit timer")
 drakengard_replace_pinned(arbiter_source
     "            m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));"
-    "            drakengard::GsGifPacketScope packetScope(unsigned(pkt.pathId),pkt.data.data(),static_cast<uint32_t>(pkt.data.size()));\n            drakengard::CaimGifConsumerScope caimPacket(pkt.data.data(),static_cast<uint32_t>(pkt.data.size()));\n            { const drakengard::GsFeTimeScope feProcess(drakengard::GsFeCat::GifProcess); m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size())); }"
+    "            drakengard::GsGifPacketScope packetScope(unsigned(pkt.pathId),pkt.data.data(),static_cast<uint32_t>(pkt.data.size()));\n            drakengard::CaimGifConsumerScope caimPacket(pkt.data.data(),static_cast<uint32_t>(pkt.data.size()));\n            { const drakengard::GsFeTimeScope feProcess(drakengard::GsFeCat::GifProcess); if(!drakengard::tryRetireNativeTitleDma(unsigned(pkt.pathId),pkt.data.data(),static_cast<uint32_t>(pkt.data.size()))) m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size())); }"
     "GIF packet source scope")
 set(arbiter_file "${CMAKE_BINARY_DIR}/private_observed_GifArbiter.cpp")
 drakengard_replace_pinned(arbiter_source
     "    m_queue.push_back(std::move(pkt));"
-    "    if(unsigned(pathId)==3u) drakengard::relayGsDmaSource(data,sizeBytes,pkt.data.data());\n    drakengard::caimVifTrace.relayGif(unsigned(pathId),data,sizeBytes,pkt.data.data());\n    if(unsigned(pathId)==1u) drakengard::relayGsKickOrigin(data,sizeBytes,pkt.data.data());\n    m_queue.push_back(std::move(pkt));"
+    "    if(unsigned(pathId)==3u) drakengard::relayGsDmaSource(data,sizeBytes,pkt.data.data());\n    if(unsigned(pathId)==2u) drakengard::relayWaterPath2(data,sizeBytes,pkt.data.data());\n    drakengard::caimVifTrace.relayGif(unsigned(pathId),data,sizeBytes,pkt.data.data());\n    if(unsigned(pathId)==1u) drakengard::relayGsKickOrigin(data,sizeBytes,pkt.data.data());\n    m_queue.push_back(std::move(pkt));"
     "GIF source copied buffer identity")
 file(CONFIGURE OUTPUT "${arbiter_file}"
-    CONTENT "#include \"gs_frontend_profile.h\"\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n${arbiter_source}" @ONLY)
+    CONTENT "#include \"gs_frontend_profile.h\"\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"native_water_vif1_path2.h\"\n#include \"native_title_cutover.h\"\n${arbiter_source}" @ONLY)
 get_target_property(runtime_sources ps2_runtime SOURCES)
 list(FILTER runtime_sources EXCLUDE REGEX "/ps2_gif_arbiter[.]cpp$")
 set_property(TARGET ps2_runtime PROPERTY SOURCES "${runtime_sources}")
@@ -1271,11 +1429,26 @@ drakengard_replace_pinned(vif_source
     "                drakengard::caimVifTrace.vu1(false,cmd,runTop,runItop,m_vu1Code,m_vu1Data);\n                m_vu1MscntCallback(runTop, runItop);\n                drakengard::caimVifTrace.vu1(true,cmd,runTop,runItop,m_vu1Code,m_vu1Data);"
     "                if (!onVif1Worker()) drakengard::caimVifTrace.vu1(false,cmd,runTop,runItop,m_vu1Code,m_vu1Data);\n                m_vu1MscntCallback(runTop, runItop);\n                if (!onVif1Worker()) drakengard::caimVifTrace.vu1(true,cmd,runTop,runItop,m_vu1Code,m_vu1Data);"
     "VIF1 worker Caim MSCNT scope")
+include("${CMAKE_CURRENT_LIST_DIR}/vu_liveness.cmake")
+# Actual VIF1 DIRECT and pending-image chunk scopes; synthetic GIF header stays unowned.
+drakengard_replace_pinned(vif_source
+    "                submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);"
+    "                { drakengard::WaterVifPath2Scope waterPath(data+pos,qwCount*16,data+pos,qwCount*16,0,cmd,truncated);\n                  submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl); }"
+    "water VIF1 actual DIRECT source")
+drakengard_replace_pinned(vif_source
+    "            submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, m_vif1PendingPath2DirectHl);"
+    "            { drakengard::WaterVifPath2Scope waterPath(data+pos,chunkQw*16,imagePacket.data(),static_cast<uint32_t>(imagePacket.size()),16,0,false);\n              submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, m_vif1PendingPath2DirectHl); }"
+    "water VIF1 actual image payload source")
+drakengard_adapt_vif_liveness(vif_source)
+include("${CMAKE_CURRENT_LIST_DIR}/terrain_lineage.cmake")
+drakengard_terrain_lineage_vif(vif_source)
 set(vif_file "${CMAKE_BINARY_DIR}/private_observed_Vif1.cpp")
-file(CONFIGURE OUTPUT "${vif_file}" CONTENT "#include <optional>\n#include \"vif0_unpack.h\"\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"native_phase_time.h\"\n#include \"vif1_unpack_profile.h\"\n#include \"vif1_unpack_fast.h\"\n${vif_source}" @ONLY)
+file(CONFIGURE OUTPUT "${vif_file}" CONTENT "#include <optional>\n#include \"vif0_unpack.h\"\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"native_phase_time.h\"\n#include \"vif1_unpack_profile.h\"\n#include \"vif1_unpack_fast.h\"\n#include \"native_water_vif1_path2.h\"\n${vif_source}" @ONLY)
 set_source_files_properties("${vif_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/private_headers")
 get_target_property(runtime_sources ps2_runtime SOURCES)
 list(FILTER runtime_sources EXCLUDE REGEX "/ps2_vif1_interpreter[.]cpp$")
 set_property(TARGET ps2_runtime PROPERTY SOURCES "${runtime_sources}")
 target_sources(ps2_runtime PRIVATE "${vif_file}")
+
+

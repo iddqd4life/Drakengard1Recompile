@@ -65,15 +65,15 @@ endif()
 include("${CMAKE_CURRENT_LIST_DIR}/pinned_patch.cmake")
 drakengard_replace_pinned(memory_real_status
     "                    std::vector<uint8_t> chainBuf;"
-    "                    std::vector<uint8_t> chainBuf;\n                    if(channelBase==0x1000a000u) drakengard::beginGsDmaSource(drakengard::gsMetricPath()!=nullptr,tagAddr,chcr);"
+    "                    std::vector<uint8_t> chainBuf;\n                    if(channelBase==0x1000a000u) drakengard::beginGsDmaSource(drakengard::gsMetricPath()!=nullptr||drakengard::gsCapturePacketProvenanceEnabled(),tagAddr,chcr,drakengard::traceNativeTitleDmaBegin(m_rdram,channelBase,tagAddr,chcr,drakengard::gsDmaCpuContext.known,drakengard::gsDmaCpuContext.pc,drakengard::gsDmaCpuContext.ra));\n                    if(channelBase==0x10009000u) drakengard::waterVifBegin();"
     "GIF source chain entry")
 drakengard_replace_pinned(memory_real_status
     "                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);"
-    "                            if(channelBase==0x1000a000u) drakengard::appendGsDmaSource(chainBuf.size(),src,chunk,scratch);\n                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);"
+    "                            if(channelBase==0x1000a000u) drakengard::appendGsDmaSource(chainBuf.size(),src,chunk,scratch);\n                            if(channelBase==0x10009000u) drakengard::waterVifAppend(chainBuf.size(),src,chunk,scratch,base2+src);\n                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);"
     "GIF source chain span")
 drakengard_replace_pinned(memory_real_status
     "                        ++tagsProcessed;"
-    "                        ++tagsProcessed;\n                        if(channelBase==0x1000a000u) drakengard::markGsDmaTag(currentTagAddr);"
+    "                        ++tagsProcessed;\n                        if(channelBase==0x1000a000u) drakengard::markGsDmaTag(currentTagAddr,drakengard::traceNativeOtDmaCnt(m_rdram,physTag,id,tagQwc,tagInSPR,drakengard::gsDmaSourceStore()?drakengard::gsDmaSourceStore()->builder.tadr:0u),drakengard::traceNativeWaterDmaTag(m_rdram,physTag,id,tagQwc,tagInSPR,addr,asp,asr0,asr1));\n                        if(channelBase==0x10009000u) drakengard::waterVifTag(physTag,drakengard::traceNativeWaterDmaTag(m_rdram,physTag,id,tagQwc,tagInSPR,addr,asp,asr0,asr1,true));"
     "GIF source DMA tag")
 drakengard_replace_pinned(memory_real_status
     "                            m_pendingGifTransfers.push_back(std::move(pt));"
@@ -94,6 +94,22 @@ drakengard_replace_pinned(memory_header
     "    void processPendingTransfers();\n    std::vector<uint32_t> consumeCompletedDmacCauses();\n\n    int pollDmaRegisters();"
     [=[    void processPendingTransfers();
     std::vector<uint32_t> consumeCompletedDmacCauses();
+    // Read-only EE-owner view: do not reap, acknowledge, drain or synthesize.
+    static uint32_t nativeGraphicsDmacCauseMask(const std::vector<uint32_t>& causes) noexcept {uint32_t mask=0;for(uint32_t cause:causes)if(cause==1u||cause==2u)mask|=1u<<cause;return mask;}
+    uint32_t nativeGraphicsDmacPendingMask() noexcept {
+        try {
+            uint32_t mask = (!m_pendingVif1Transfers.empty() ? 2u : 0u) | (!m_pendingGifTransfers.empty() ? 4u : 0u);
+            // Worker completion is published before doneCount; the EE reaper
+            // clears its kick count only when it queues a real DMAC1 cause.
+            if(m_vif1Worker.queuedCount()!=m_vif1Worker.doneCount() || m_vif1Completion.inFlight() || m_vif1CompletedKicks.load(std::memory_order_acquire))return mask|2u;
+            // GifArbiter::empty is not internally locked. It is safe only
+            // after the EE owner observes every VIF1 job done (acquire).
+            // No other thread submits new VIF1 jobs; MTVU run joins first.
+            if(m_gifArbiter && !m_gifArbiter->empty())mask|=4u;
+            std::lock_guard<std::mutex> lock(m_completedDmacMutex);
+            return mask|nativeGraphicsDmacCauseMask(m_completedDmacCauses);
+        } catch(...) {return 6u;}
+    }
 
     // Opt-in VIF1/VU1 worker: a channel 1 kick snapshots its source data and
     // runs VIF1 commands and VU1 microprograms on a dedicated thread. Sync
@@ -132,7 +148,7 @@ drakengard_replace_pinned(memory_header
     "    void completeDmacChannel(uint32_t channelBase, uint32_t cause);\n    void queueCompletedDmacCause(uint32_t cause);\n    void reapVif1Completion();"
     "PS2Memory VIF1 completion reap declaration")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/private_headers/runtime")
-file(WRITE "${CMAKE_BINARY_DIR}/private_headers/runtime/ps2_memory.h" "${memory_header}")
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/private_headers/runtime/ps2_memory.h" CONTENT "${memory_header}" @ONLY)
 
 drakengard_replace_pinned(memory_real_status
     "PS2Memory::~PS2Memory()\n{\n    drakengard::GsCpuDrawFifo::memoryBound(this);"
@@ -188,7 +204,7 @@ drakengard_replace_pinned(memory_real_status
     "VIF1 worker PATH3 drain before queueing VIF1")
 drakengard_replace_pinned(memory_real_status
     "    const bool hadVif1 = !m_pendingVif1Transfers.empty();\n    for (auto &p : m_pendingVif1Transfers)\n    {"
-    "    const bool hadVif1 = !m_pendingVif1Transfers.empty();\n    std::vector<std::vector<uint8_t>> vif1Jobs;\n    const uint32_t vif1Vu0Fbrst = (vif1Threaded && hadVif1 && m_vu0FbrstProvider) ? m_vu0FbrstProvider() : 0u;\n    for (auto &p : m_pendingVif1Transfers)\n    {\n        if (vif1Threaded)\n        {\n            std::vector<uint8_t> data;\n            if (!p.chainData.empty())\n            {\n                data = std::move(p.chainData);\n            }\n            else if (p.qwc > 0)\n            {\n                uint32_t srcPhys = 0u;\n                const uint64_t bytes64 = static_cast<uint64_t>(p.qwc) * 16ull;\n                const uint32_t sizeBytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);\n                try\n                {\n                    srcPhys = translateAddress(p.srcAddr);\n                }\n                catch (const std::exception &)\n                {\n                    continue;\n                }\n                data = p.fromScratchpad\n                    ? drakengard::vif1SnapshotTransfer(m_scratchpad, PS2_SCRATCHPAD_SIZE, srcPhys, sizeBytes)\n                    : drakengard::vif1SnapshotTransfer(m_rdram, PS2_RAM_SIZE, srcPhys, sizeBytes);\n            }\n            if (!data.empty())\n                vif1Jobs.push_back(std::move(data));\n            continue;\n        }"
+    "    const bool hadVif1 = !m_pendingVif1Transfers.empty();\n    std::vector<std::pair<std::vector<uint8_t>,std::shared_ptr<const drakengard::WaterVifMap>>> vif1Jobs;\n    const uint32_t vif1Vu0Fbrst = (vif1Threaded && hadVif1 && m_vu0FbrstProvider) ? m_vu0FbrstProvider() : 0u;\n    for (auto &p : m_pendingVif1Transfers)\n    {\n        if (vif1Threaded)\n        {\n            std::vector<uint8_t> data;\n            auto water=drakengard::waterVifTake(p.chainData.data(),p.chainData.size());\n            if (!p.chainData.empty())\n            {\n                data = std::move(p.chainData);\n            }\n            else if (p.qwc > 0)\n            {\n                uint32_t srcPhys = 0u;\n                const uint64_t bytes64 = static_cast<uint64_t>(p.qwc) * 16ull;\n                const uint32_t sizeBytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);\n                try\n                {\n                    srcPhys = translateAddress(p.srcAddr);\n                }\n                catch (const std::exception &)\n                {\n                    continue;\n                }\n                data = p.fromScratchpad\n                    ? drakengard::vif1SnapshotTransfer(m_scratchpad, PS2_SCRATCHPAD_SIZE, srcPhys, sizeBytes)\n                    : drakengard::vif1SnapshotTransfer(m_rdram, PS2_RAM_SIZE, srcPhys, sizeBytes);\n            }\n            if (!data.empty())\n                vif1Jobs.emplace_back(std::move(data),std::move(water));\n            continue;\n        }"
     "VIF1 worker source snapshot at kick")
 drakengard_replace_pinned(memory_real_status
     "    m_pendingVif1Transfers.clear();\n\n    if (m_gifArbiter)\n        m_gifArbiter->drain();"
@@ -199,9 +215,9 @@ drakengard_replace_pinned(memory_real_status
     {
         hadVif1Deferred = true;
         m_vif1Completion.addJobs(static_cast<uint32_t>(vif1Jobs.size()));
-        for (auto &data : vif1Jobs)
+        for (auto &job : vif1Jobs)
         {
-            m_vif1Worker.submit([this, data = std::move(data), vif1Vu0Fbrst]() {
+            m_vif1Worker.submit([this, data = std::move(job.first), water=std::move(job.second), vif1Vu0Fbrst]() {
                 m_vif1JobVu0Fbrst = vif1Vu0Fbrst;
                 auto finish = [this]() {
                     if (m_vif1Completion.jobFinished())
@@ -213,6 +229,8 @@ drakengard_replace_pinned(memory_real_status
                 };
                 try
                 {
+                    drakengard::nativeGsExperimentalRequireHealthy();
+                    drakengard::WaterVifScope waterScope(data.data(),static_cast<uint32_t>(data.size()),water);
                     processVIF1Data(data.data(), static_cast<uint32_t>(data.size()));
                     if (m_gifArbiter)
                         m_gifArbiter->drain();
@@ -248,11 +266,11 @@ drakengard_replace_pinned(memory_real_status
     "VIF1 worker wait for masked PATH3 flush")
 drakengard_replace_pinned(memory_real_status
     "bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)\n{"
-    "bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)\n{\n    waitForVif1();\n    reapVif1Completion();"
+    "bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)\n{\n    if(drakengard::gsOrderedGeometryEnabled())return false;\n    waitForVif1();\n    reapVif1Completion();"
     "VIF1 worker wait for native GIF image upload")
 drakengard_replace_pinned(memory_real_status
     "bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)\n{"
-    "bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)\n{\n    waitForVif1();\n    reapVif1Completion();"
+    "bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)\n{\n    if(drakengard::gsOrderedGeometryEnabled())return false;\n    waitForVif1();\n    reapVif1Completion();"
     "VIF1 worker wait for native GIF packed chain")
 set(vif1_worker_methods [=[
 bool PS2Memory::onVif1Worker() const
@@ -324,11 +342,25 @@ uint32_t PS2Memory::vif1VpuStatForEe(uint32_t current)
 }
 ]=])
 string(APPEND memory_real_status "${vif1_worker_methods}")
+include("${CMAKE_CURRENT_LIST_DIR}/vu_liveness.cmake")
+drakengard_adapt_memory_liveness(memory_real_status)
+# Opt-in narrow water VIF1 copied-chain evidence only.
+drakengard_replace_pinned(memory_real_status
+    "                            m_pendingVif1Transfers.push_back(std::move(pt));"
+    "                            drakengard::waterVifQueue(pt.chainData.data(),pt.chainData.size());\n                            m_pendingVif1Transfers.push_back(std::move(pt));"
+    "water VIF1 chain immutable association")
+drakengard_replace_pinned(memory_real_status
+    "            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));"
+    "            drakengard::WaterVifScope waterScope(p.chainData.data(),static_cast<uint32_t>(p.chainData.size()),drakengard::waterVifTake(p.chainData.data(),p.chainData.size()));\n            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));"
+    "water serial VIF1 job ownership")
+include("${CMAKE_CURRENT_LIST_DIR}/terrain_lineage.cmake")
+drakengard_terrain_lineage_memory(memory_real_status)
 file(CONFIGURE OUTPUT "${memory_file}"
-    CONTENT "#include <cstdlib>\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"ipu_diagnostic.h\"\n#include \"iop_bridge.h\"\n#include \"empty_gif_chain.h\"\n${memory_real_status}" @ONLY)
+    CONTENT "#include <cstdlib>\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"ipu_diagnostic.h\"\n#include \"iop_bridge.h\"\n#include \"empty_gif_chain.h\"\n#include \"native_gs_experimental_gate.h\"\n#include \"native_water_vif1_path2.h\"\n#include \"native_title_source_trace.h\"\n${memory_real_status}" @ONLY)
 set_source_files_properties("${memory_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib")
 get_target_property(runtime_sources ps2_runtime SOURCES)
 list(FILTER runtime_sources EXCLUDE REGEX "/ps2_memory[.]cpp$")
 set_property(TARGET ps2_runtime PROPERTY SOURCES "${runtime_sources}")
 target_sources(ps2_runtime PRIVATE "${memory_file}")
+

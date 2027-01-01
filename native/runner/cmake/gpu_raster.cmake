@@ -265,6 +265,247 @@ function(drakengard_use_color_barrier variable method)
     set("${variable}" "${prefix}${body}${suffix}" PARENT_SCOPE)
 endfunction()
 
+# Non-suppressing, opt-in GS-owner page audit. Keep hooks scoped to exact
+# methods so caller state and the original draw/transfer operations remain.
+function(drakengard_install_native_gs_audit variable)
+    set(src "${${variable}}")
+    if(src MATCHES "native_gs_suppression_observer[.]h")
+        return()
+    endif()
+    drakengard_replace_pinned(src "#include \"gs_gpu_bridge.h\""
+        "#include \"gs_gpu_bridge.h\"\n#include \"native_gs_suppression_observer.h\"\n#include \"native_blur_backend_receipt.h\"\n#include \"native_water_backend_trace.h\"" "native GS dry-run include")
+    drakengard_replace_pinned(src "        if (callerHooks) drakengard::caimVifTrace.draw(batch);\n        const auto& state = batch.state;"
+        "        if (callerHooks) drakengard::caimVifTrace.draw(batch);\n        drakengard::blurBackendObserveDraw(this, batch);\n        drakengard::waterPhysicalObserveDraw(batch);\n        drakengard::nativeGsSuppressionObserver.draw(this, batch);\n        const auto& state = batch.state;" "native GS dry-run draw")
+    drakengard_replace_pinned(src "        drakengard::gpuBridge.submit(this, clear, m_vram, m_vramSize, [](uint32_t){return 0u;});"
+        "        drakengard::blurBackendObserveDraw(this, clear);\n        drakengard::waterPhysicalObserveDraw(clear);\n        drakengard::nativeGsSuppressionObserver.draw(this, clear);\n        drakengard::gpuBridge.submit(this, clear, m_vram, m_vramSize, [](uint32_t){return 0u;});" "native GS dry-run direct clear")
+    drakengard_replace_pinned(src "    if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))\n        return;\n\n    switch (tex0.cld)"
+        "    if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))\n        return;\n    drakengard::nativeGsSuppressionObserver.clut(this, tex0, texclut);\n\n    switch (tex0.cld)" "native GS dry-run CLUT")
+    drakengard_replace_pinned(src "    if (command.direction == 1u || command.direction == 2u) drakengard::gpuBridge.barrier(this, __func__);"
+        "    drakengard::nativeGsSuppressionObserver.transfer(this, command);\n    if (command.direction == 1u || command.direction == 2u) drakengard::gpuBridge.barrier(this, __func__);" "native GS dry-run transfer")
+    drakengard_replace_pinned(src "    return ReadVramUnlocked(psm, base, bw, x, y);"
+        "    drakengard::nativeGsSuppressionObserver.read(this, base, bw, psm, x, y);\n    return ReadVramUnlocked(psm, base, bw, x, y);" "native GS dry-run direct read")
+    drakengard_replace_pinned(src "    WriteVramUnlocked(psm, base, bw, x, y, value);\n    markClutPagesRect"
+        "    drakengard::nativeGsSuppressionObserver.write(this, base, bw, psm, x, y);\n    WriteVramUnlocked(psm, base, bw, x, y, value);\n    markClutPagesRect" "native GS dry-run direct write")
+    drakengard_replace_pinned(src "void GSCpuBackend::Sync(GSSyncReason)\n{\n    DrainCpuCommands();\n    std::lock_guard<std::mutex> lock(m_mutex);"
+        "void GSCpuBackend::Sync(GSSyncReason reason)\n{\n    DrainCpuCommands();\n    std::lock_guard<std::mutex> lock(m_mutex);\n    drakengard::nativeGsSuppressionObserver.sync(this, reason);" "native GS dry-run real GS FINISH/sync")
+    drakengard_replace_pinned(src "void GSCpuBackend::ResetUnlocked()\n{"
+        "void GSCpuBackend::ResetUnlocked()\n{\n    drakengard::nativeGsSuppressionObserver.reset(this);" "native GS dry-run reset/backing")
+    drakengard_replace_pinned(src "    m_drawFifo.shutdown();\n    drakengard::gpuBridge.detach(this);"
+        "    m_drawFifo.shutdown();\n    drakengard::nativeGsSuppressionObserver.reset(this);\n    drakengard::gpuBridge.detach(this);" "native GS dry-run detach")
+    # Full memory snapshots have no scope information. Audit as unknown,
+    # distinct from Sync(Presentation), which is a host scanout latch.
+    # The latch profiler transforms the mutex/barrier only AFTER this fresh
+    # configure pass. Scope the stable validity check to SnapshotVram so
+    # both the pre-profile and already-profiled backend forms work.
+    string(FIND "${src}" "void GSCpuBackend::SnapshotVram(" snapshot_begin)
+    string(FIND "${src}" "GSTransferSnapshot GSCpuBackend::GetTransferSnapshot(" snapshot_end)
+    if(snapshot_begin LESS 0 OR snapshot_end LESS snapshot_begin)
+        message(FATAL_ERROR "Pinned native GS dry-run snapshot region changed")
+    endif()
+    math(EXPR snapshot_length "${snapshot_end} - ${snapshot_begin}")
+    string(SUBSTRING "${src}" ${snapshot_begin} ${snapshot_length} snapshot_original)
+    set(snapshot_region "${snapshot_original}")
+    drakengard_replace_pinned(snapshot_region "    if (!m_vram || m_vramSize == 0u)"
+        "    drakengard::nativeGsSuppressionObserver.unknown(this);\n    if (!m_vram || m_vramSize == 0u)" "native GS dry-run full snapshot")
+    string(REPLACE "${snapshot_original}" "${snapshot_region}" src "${src}")
+    set("${variable}" "${src}" PARENT_SCOPE)
+endfunction()
+# Experimental opt-in upgrade, applied after the original non-suppressing
+# dry-run hooks. The default observer still returns false for every draw.
+function(drakengard_install_native_gs_skip variable)
+    set(src "${${variable}}")
+    if(src MATCHES "if [(]drakengard::nativeGsSuppressionObserver[.]draw[(]this, batch[)][)]")
+        return()
+    endif()
+    drakengard_replace_pinned(src "        drakengard::nativeGsSuppressionObserver.draw(this, batch);"
+        "        if (drakengard::nativeGsSuppressionObserver.draw(this, batch)) return;" "native GS experimental omit only audited raster")
+    drakengard_replace_pinned(src "        drakengard::nativeGsSuppressionObserver.draw(this, clear);"
+        "        if (drakengard::nativeGsSuppressionObserver.draw(this, clear)) return true;" "native GS experimental audited direct clear")
+    drakengard_replace_pinned(src "    drakengard::nativeGsSuppressionObserver.reset(this);\n    drakengard::gpuBridge.detach(this);"
+        "    drakengard::nativeGsSuppressionObserver.detach(this);\n    drakengard::gpuBridge.detach(this);" "native GS experimental nonthrowing detach")
+    drakengard_replace_pinned(src "    drakengard::gpuBridge.barrier(this, __func__);\n    drakengard::nativeGsSuppressionObserver.read(this, base, bw, psm, x, y);"
+        "    drakengard::nativeGsSuppressionObserver.read(this, base, bw, psm, x, y);\n    drakengard::gpuBridge.barrier(this, __func__);" "native GS experimental read before barrier")
+    drakengard_replace_pinned(src "    drakengard::gpuBridge.barrier(this, __func__);\n    drakengard::gsFrameReplayCapture.vramWrite(this);\n    drakengard::nativeGsSuppressionObserver.write(this, base, bw, psm, x, y);"
+        "    drakengard::nativeGsSuppressionObserver.write(this, base, bw, psm, x, y);\n    drakengard::gpuBridge.barrier(this, __func__);\n    drakengard::gsFrameReplayCapture.vramWrite(this);" "native GS experimental write before barrier")
+    drakengard_replace_pinned(src "    drakengard::gpuBridge.observeUpload(this, m_transfer.bitbltbuf.dbp,"
+        [=[    const uint32_t waterCopiedBefore=m_transferState.copiedPixels;
+    drakengard::waterPhysicalObserveUpload(m_transfer,data,sizeBytes,waterCopiedBefore);
+    if(auto shortPalette=drakengard::nativeGsSuppressionObserver.shortPaletteUpload(this,m_transfer,data,sizeBytes,m_transferState.direction,m_transferState.copiedPixels,m_transferState.totalPixels,m_transferState.x,m_transferState.y)){
+        try{
+            if(!m_vram||!drakengard::gpuBridge.restoreScratchPalette(this,*shortPalette,m_vram,m_vramSize)){
+                drakengard::nativeGsExperimentalFail("short palette ordered GPU upload rejected");drakengard::nativeGsExperimentalRequireHealthy();
+            }
+            markClutPagesRect(m_transfer.bitbltbuf.dpsm,m_transfer.bitbltbuf.dbp,m_transfer.bitbltbuf.dbw,m_transfer.trxpos.dsax,m_transfer.trxpos.dsay,m_transfer.trxreg.rrw,m_transfer.trxreg.rrh);
+            m_texturePageCache.Invalidate();m_transferState.x=7;m_transferState.y=1;m_transferState.copiedPixels=16;m_transferState.direction=3u;m_transferState.totalPixels=0u;
+            drakengard::nativeGsSuppressionObserver.completeShortPalette(this,*shortPalette,true,m_transferState.direction,m_transferState.copiedPixels,m_transferState.totalPixels);
+            return;
+        }catch(...){drakengard::nativeGsExperimentalFail("short palette commit failed");throw;}
+    }
+    auto scratchRestore=drakengard::nativeGsSuppressionObserver.upload(this,m_transfer,data,sizeBytes,m_transferState.direction,m_transferState.copiedPixels,m_transferState.totalPixels,m_transferState.x,m_transferState.y);
+    if(scratchRestore){
+        try {
+            if(!m_vram||!drakengard::gpuBridge.restoreScratchUpload(this,*scratchRestore,m_vram,m_vramSize)){
+                drakengard::nativeGsExperimentalFail("scratch upload GPU ownership/order proof rejected");
+                drakengard::nativeGsExperimentalRequireHealthy();
+            }
+            const auto total=m_transferState.totalPixels;const auto width=m_transfer.trxreg.rrw;
+            markClutPagesRect(m_transfer.bitbltbuf.dpsm,m_transfer.bitbltbuf.dbp,m_transfer.bitbltbuf.dbw,m_transfer.trxpos.dsax,m_transfer.trxpos.dsay,m_transfer.trxreg.rrw,m_transfer.trxreg.rrh);
+            m_transferState.x=m_transfer.trxpos.dsax+(total-1u)%width;
+            m_transferState.y=m_transfer.trxpos.dsay+(total-1u)/width;
+            m_transferState.copiedPixels=total;m_transferState.direction=3u;m_transferState.totalPixels=0u;
+            drakengard::nativeGsSuppressionObserver.completeScratchUpload(this,*scratchRestore,m_transferState.direction,m_transferState.copiedPixels,m_transferState.totalPixels,true);
+            drakengard::waterPhysicalCommitUpload(m_transfer,data,sizeBytes,waterCopiedBefore,true);
+            return;
+        }catch(...){drakengard::nativeGsExperimentalFail("scratch upload commit failed");throw;}
+    }
+    // Existing GPU UploadScope is constructed later and destroyed first;
+    // this records actual completed write + successful GPU upload snapshot,
+    // never merely the source callback at packet entry.
+    bool waterUploadCommitted=false;
+    struct WaterActualUploadCommitScope {
+        const GSTransferCommand& command;const GSTransferSnapshot& state;const uint8_t* data;uint32_t bytes,before;const bool& gpuCommitted;int exceptions;
+        ~WaterActualUploadCommitScope() noexcept {drakengard::waterPhysicalCommitUpload(command,data,bytes,before,gpuCommitted&&std::uncaught_exceptions()==exceptions&&state.direction==3&&!state.totalPixels&&uint64_t(state.copiedPixels)==uint64_t(command.trxreg.rrw)*command.trxreg.rrh);}
+    } waterActualUploadCommit{m_transfer,m_transferState,data,sizeBytes,waterCopiedBefore,waterUploadCommitted,std::uncaught_exceptions()};
+    drakengard::gpuBridge.observeUpload(this, m_transfer.bitbltbuf.dbp,]=] "native GS experimental image upload")
+    drakengard_replace_pinned(src "    drakengard::GpuBridge::UploadScope gpuUploadScope(drakengard::gpuBridge, this, gpuUploadTracked);"
+        "    drakengard::GpuBridge::UploadScope gpuUploadScope(drakengard::gpuBridge, this, gpuUploadTracked, &waterUploadCommitted);" "water actual completed GPU upload receipt")
+    drakengard_replace_pinned(src "            LoadClutUnlocked(tex0, texclut);\n            m_clutDirtyPages &= ~clutSourcePages;"
+        "            LoadClutUnlocked(tex0, texclut);\n            drakengard::waterPhysicalCommitClut(tex0,texclut);\n            drakengard::nativeGsSuppressionObserver.completeShortPaletteClut(this,tex0,texclut,m_clut);\n            drakengard::nativeGsSuppressionObserver.waterClutReturned(this,tex0,m_clut);\n            m_clutDirtyPages &= ~clutSourcePages;" "water actual completed CLUT receipt")
+    drakengard_replace_pinned(src "    const bool clutCacheEligible = clutGpuRaster &&"
+        "    const bool clutCacheEligible = clutGpuRaster && !(drakengard::gsExperimentalWaterOverwriteEnabled() && tex0.tbp0==0x2ba0 && tex0.cbp==0x2be4 && tex0.cld==1u) && !drakengard::nativeGsSuppressionObserver.forceWaterClut(this,tex0) && !(drakengard::gsExperimentalShortPaletteEnabled() && drakengard::nativeGsExperimentalTainted() && tex0.cbp==0x2fe0) &&" "water exact first producer real CLUT load")
+    drakengard_replace_pinned(src "    drakengard::gsFrameReplayCapture.draw(this, batch, [&] {"
+        "    drakengard::nativeGsExperimentalRequireHealthy();\n    if (drakengard::nativeGsExperimentalArmed() && drakengard::gsFrameReplayCapture.active()) { drakengard::nativeGsExperimentalFail(\"legacy replay capture requested\"); drakengard::nativeGsExperimentalRequireHealthy(); }\n    drakengard::gsFrameReplayCapture.draw(this, batch, [&] {" "native GS experimental guard before replay capture")
+    # SnapshotVram's profile wrapper is added later on a fresh configure.
+    # Place the audit before the barrier, preserving that profiling anchor.
+    string(FIND "${src}" "void GSCpuBackend::SnapshotVram(" snapshot_begin)
+    string(FIND "${src}" "GSTransferSnapshot GSCpuBackend::GetTransferSnapshot(" snapshot_end)
+    math(EXPR snapshot_length "${snapshot_end} - ${snapshot_begin}")
+    string(SUBSTRING "${src}" ${snapshot_begin} ${snapshot_length} snapshot_original)
+    set(snapshot_region "${snapshot_original}")
+    drakengard_replace_pinned(snapshot_region "    drakengard::nativeGsSuppressionObserver.unknown(this);\n" "" "native GS experimental remove old snapshot check")
+    drakengard_replace_pinned(snapshot_region "drakengard::gpuBridge.barrier(this, __func__);"
+        "drakengard::nativeGsSuppressionObserver.unknown(this);\n    drakengard::gpuBridge.barrier(this, __func__);" "native GS experimental snapshot before barrier")
+    string(REPLACE "${snapshot_original}" "${snapshot_region}" src "${src}")
+    drakengard_replace_pinned(src "uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)\n{\n    DrainCpuCommands(drakengard::Vif1FifoSite::Readback);\n    std::lock_guard<std::mutex> lock(m_mutex);"
+        "uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)\n{\n    DrainCpuCommands(drakengard::Vif1FifoSite::Readback);\n    std::lock_guard<std::mutex> lock(m_mutex);\n    drakengard::nativeGsSuppressionObserver.unknown(this);" "native GS experimental readback consumption")
+    drakengard_replace_pinned(src "PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)\n{"
+        "PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)\n{\n    if (drakengard::nativeGsExperimentalTainted() || drakengard::nativeGsExperimentalFatal()) { drakengard::nativeGsExperimentalFail(\"legacy backend present requested\"); return {}; }" "native GS experimental forbid legacy backend present")
+    drakengard_replace_pinned(src "PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationRequest &request)\n{"
+        "PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationRequest &request)\n{\n    if (drakengard::nativeGsExperimentalTainted() || drakengard::nativeGsExperimentalFatal()) { drakengard::nativeGsExperimentalFail(\"legacy local memory scanout requested\"); return {}; }" "native GS experimental forbid legacy scanout")
+    set("${variable}" "${src}" PARENT_SCOPE)
+endfunction()
+function(drakengard_install_native_backend variable)
+    set(src "${${variable}}")
+    if(src MATCHES "native_render_backend.h")
+        set("${variable}" "${src}" PARENT_SCOPE)
+        return()
+    endif()
+    drakengard_replace_pinned(src "using namespace GSInternal;"
+        "using namespace GSInternal;\n#include \"native_render_backend.h\"" "native backend include")
+    drakengard_replace_pinned(src
+        "void GSCpuBackend::SubmitImmediate(const GSPrimitiveBatch &batch,bool callerHooks)\n{"
+        "void GSCpuBackend::SubmitImmediate(const GSPrimitiveBatch &batch,bool callerHooks)\n{\n    if (drakengard::nativeRenderExclusive()) { drakengard::nativeBackendRecord(drakengard::NativeBackendOp::Draw); return; }"
+        "native backend submit")
+    drakengard_replace_pinned(src
+        "void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)\n{"
+        "void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)\n{\n    if (drakengard::nativeRenderExclusive()) { drakengard::nativeBackendRecord(drakengard::NativeBackendOp::Draw); return; }"
+        "native backend draw")
+    drakengard_replace_pinned(src
+        "    const bool clutGpuRaster = drakengard::useGpuRaster();"
+        "    if (drakengard::nativeRenderExclusive()) { drakengard::nativeBackendRecord(drakengard::NativeBackendOp::Clut); return; }\n    const bool clutGpuRaster = drakengard::useGpuRaster();"
+        "native backend palette")
+    drakengard_replace_pinned(src
+        "void GSCpuBackend::UploadImageImmediate(const uint8_t *data, uint32_t sizeBytes)\n{\n    std::lock_guard<std::mutex> lock(m_mutex);"
+        [=[void GSCpuBackend::UploadImageImmediate(const uint8_t *data, uint32_t sizeBytes)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (drakengard::nativeRenderExclusive()) {
+        drakengard::nativeBackendRecord(drakengard::NativeBackendOp::Upload);
+        if (!data || !m_vram) return;
+        unsigned bits = 0;
+        switch (m_transfer.bitbltbuf.dpsm) {
+        case GS_PSM_CT32: case GS_PSM_Z32: bits = 32; break;
+        case GS_PSM_CT24: case GS_PSM_Z24: bits = 24; break;
+        case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_Z16: case GS_PSM_Z16S: bits = 16; break;
+        case GS_PSM_T8: case GS_PSM_T8H: bits = 8; break;
+        case GS_PSM_T4: case GS_PSM_T4HL: case GS_PSM_T4HH: bits = 4; break;
+        default: break;
+        }
+        drakengard::nativeBackendSkipUpload(m_transferState, m_transfer.trxreg.rrw,
+            m_transfer.trxpos.dsax, m_transfer.trxpos.dsay, sizeBytes, bits);
+        return;
+    }]=] "native backend upload")
+    drakengard_replace_pinned(src
+        "void GSCpuBackend::PerformLocalToLocalTransfer()\n{"
+        [=[void GSCpuBackend::PerformLocalToLocalTransfer()
+{
+    if (drakengard::nativeRenderExclusive()) {
+        drakengard::nativeBackendRecord(drakengard::NativeBackendOp::LocalCopy);
+        m_transferState.copiedPixels = m_transfer.trxreg.rrw * m_transfer.trxreg.rrh;
+        m_transferState.direction = 3u;
+        return;
+    }]=] "native backend local copy")
+    drakengard_replace_pinned(src
+        "void GSCpuBackend::PerformLocalToHostTransfer()\n{"
+        "void GSCpuBackend::PerformLocalToHostTransfer()\n{\n    if (drakengard::nativeRenderExclusive()) drakengard::nativeBackendReadbackUnsupported();"
+        "native backend readback")
+    drakengard_replace_pinned(src
+        "bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)\n{"
+        "bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)\n{\n    if (drakengard::nativeRenderExclusive()) { DrainCpuCommands(); drakengard::nativeBackendRecord(drakengard::NativeBackendOp::Clear); return true; }"
+        "native backend clear")
+    drakengard_replace_pinned(src
+        "    if (command.direction == 1u || command.direction == 2u) drakengard::gpuBridge.barrier(this, __func__);"
+        "    if (!drakengard::nativeRenderExclusive() && (command.direction == 1u || command.direction == 2u)) drakengard::gpuBridge.barrier(this, __func__);"
+        "native backend transfer barrier")
+    drakengard_replace_pinned(src
+        "uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)\n{\n    DrainCpuCommands(drakengard::Vif1FifoSite::Readback);\n    std::lock_guard<std::mutex> lock(m_mutex);\n    drakengard::nativeGsSuppressionObserver.unknown(this);\n    drakengard::gpuBridge.barrier(this, __func__);"
+        "uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)\n{\n    DrainCpuCommands(drakengard::Vif1FifoSite::Readback);\n    std::lock_guard<std::mutex> lock(m_mutex);\n    if (drakengard::nativeRenderExclusive()) drakengard::nativeBackendReadbackUnsupported();\n    drakengard::nativeGsSuppressionObserver.unknown(this);\n    drakengard::gpuBridge.barrier(this, __func__);"
+        "native backend readback consumption")
+    set("${variable}" "${src}" PARENT_SCOPE)
+endfunction()
+# Restrict public CPU memory access after ownership changes. Empty FIFO polls
+# remain valid, while any actual read of stale GS memory is unsupported.
+function(drakengard_guard_native_memory variable)
+    set(src "${${variable}}")
+    if(src MATCHES "native backend guarded memory")
+        set("${variable}" "${src}" PARENT_SCOPE)
+        return()
+    endif()
+    drakengard_replace_pinned(src
+        "uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)\n{\n    DrainCpuCommands(drakengard::Vif1FifoSite::Readback);\n    std::lock_guard<std::mutex> lock(m_mutex);\n    if (drakengard::nativeRenderExclusive()) drakengard::nativeBackendReadbackUnsupported();"
+        [=[uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
+{
+    DrainCpuCommands(drakengard::Vif1FifoSite::Readback);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    // native backend guarded memory
+    if (drakengard::nativeRenderExclusive()) {
+        if (!dst || maxBytes == 0u || m_localToHostReadPos >= m_localToHostBuffer.size()) return 0u;
+        drakengard::nativeBackendReadbackUnsupported();
+    }]=] "native empty readback poll")
+    drakengard_replace_pinned(src
+        "uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const\n{\n    DrainCpuCommands(drakengard::Vif1FifoSite::Readback);\n    std::lock_guard<std::mutex> lock(m_mutex);"
+        "uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const\n{\n    DrainCpuCommands(drakengard::Vif1FifoSite::Readback);\n    std::lock_guard<std::mutex> lock(m_mutex);\n    if (drakengard::nativeRenderExclusive()) drakengard::nativeBackendReadbackUnsupported();"
+        "native direct read")
+    drakengard_replace_pinned(src
+        "void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)\n{\n    DrainCpuCommands();\n    std::lock_guard<std::mutex> lock(m_mutex);"
+        "void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)\n{\n    DrainCpuCommands();\n    std::lock_guard<std::mutex> lock(m_mutex);\n    if (drakengard::nativeRenderExclusive()) { drakengard::nativeBackendRecord(drakengard::NativeBackendOp::Upload); return; }"
+        "native direct write")
+    drakengard_replace_pinned(src
+        "                                       uint32_t sourceOriginY) const\n{"
+        "                                       uint32_t sourceOriginY) const\n{\n    if (drakengard::nativeRenderExclusive()) drakengard::nativeBackendReadbackUnsupported();"
+        "native frame readback")
+    drakengard_replace_pinned(src
+        "void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const\n{"
+        "void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const\n{\n    if (drakengard::nativeRenderExclusive()) drakengard::nativeBackendReadbackUnsupported();"
+        "native full snapshot readback")
+    foreach(method IN ITEMS Present PresentFromLocalMemory)
+        drakengard_replace_pinned(src
+            "PresentationFrame GSCpuBackend::${method}(const GSPresentationRequest &request)\n{"
+            "PresentationFrame GSCpuBackend::${method}(const GSPresentationRequest &request)\n{\n    if (drakengard::nativeRenderExclusive()) drakengard::nativeBackendReadbackUnsupported();"
+            "native legacy scanout guard")
+    endforeach()
+    set("${variable}" "${src}" PARENT_SCOPE)
+endfunction()
 function(drakengard_gpu_raster variable)
     set(src "${${variable}}")
     if(src MATCHES "gs_gpu_bridge[.]h")
@@ -279,6 +520,10 @@ function(drakengard_gpu_raster variable)
         drakengard_track_gpu_cpu_writes(src)
         drakengard_use_color_barrier(src Flush)
         drakengard_use_color_barrier(src Sync)
+        drakengard_install_native_gs_audit(src)
+        drakengard_install_native_gs_skip(src)
+        drakengard_install_native_backend(src)
+        drakengard_guard_native_memory(src)
         set("${variable}" "${src}" PARENT_SCOPE)
         return()
     endif()
@@ -318,6 +563,14 @@ function(drakengard_gpu_raster variable)
         const uint32_t* palette = nullptr;
         if (state.prim.tme && tex.psm >= 16 && tex.psm < 48)
             palette = ClutPaletteTable(state);
+        if(auto waterOverwrite=drakengard::nativeGsSuppressionObserver.takeWaterOverwrite(this,batch)){
+            try {
+                auto receipt=drakengard::gpuBridge.submitVerifiedWaterOverwrite(this,batch,m_vram,m_vramSize,[&](uint32_t i){return LookupCLUT(state,uint8_t(i),tex.cpsm,tex.csm,tex.csa,tex.psm);},palette,*waterOverwrite);
+                if(!receipt){drakengard::nativeGsExperimentalFail("retained water GPU command proof rejected");drakengard::nativeGsExperimentalRequireHealthy();}
+                drakengard::nativeGsSuppressionObserver.completeWaterOverwrite(this,batch,*receipt);
+                return;
+            }catch(...){drakengard::nativeGsExperimentalFail("retained water overwrite GPU execution failed");throw;}
+        }
         drakengard::gpuBridge.submit(this, batch, m_vram, m_vramSize, [&](uint32_t i) {
             return LookupCLUT(state, uint8_t(i), tex.cpsm, tex.csm, tex.csa, tex.psm);
         }, palette);
@@ -515,11 +768,12 @@ function(drakengard_gpu_raster variable)
 }]=] "GS Flush timing profile")
     drakengard_use_color_barrier(src Flush)
     drakengard_use_color_barrier(src Sync)
-    if(WIN32)
-        string(APPEND src "\n#include \"gs_gpu_wgl.h\"\n")
-    else()
-        string(APPEND src "\n#include \"gs_gpu_glx.h\"\n")
-    endif()
+    drakengard_install_native_gs_audit(src)
+    drakengard_install_native_gs_skip(src)
+    drakengard_install_native_backend(src)
+    drakengard_guard_native_memory(src)
+    # Platform GL ownership now links from independent drakengard_host_gl.
+    # No WGL/GLX implementation is emitted into the old GS backend unit.
     string(FIND "${src}" "GSCpuBackend::SubmitImmediate(" submitImmediateBegin)
     if(submitImmediateBegin LESS 0)
         message(FATAL_ERROR "Missing GS SubmitImmediate method")
@@ -554,3 +808,8 @@ if(CMAKE_SCRIPT_MODE_FILE AND DEFINED GS_BUILD)
         file(WRITE "${path}" "${source}")
     endif()
 endif()
+
+
+
+
+

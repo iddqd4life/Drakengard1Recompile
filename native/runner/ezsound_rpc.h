@@ -12,6 +12,48 @@
 namespace drakengard {
 inline constexpr size_t EzSoundDiagnosticWordLimit = 16;
 inline constexpr size_t EzSoundDiagnosticChangedWordLimit = 8;
+inline constexpr size_t EzSoundVoiceRecordOffset = 0x74;
+inline constexpr size_t EzSoundVoiceRecordSize = 0x18;
+inline constexpr uint32_t EzSoundIopRamSize = 0x200000u;
+inline constexpr uint32_t EzSoundSpuRamSize = 0x200000u;
+
+struct EzSoundVoiceRecord {
+    uint32_t source{}, bufferSize{}, ssa{};
+    uint16_t core{}, voice{}, pitch{}, volumeLeft{}, volumeRight{}, rawState{};
+    bool operator==(const EzSoundVoiceRecord&) const = default;
+};
+
+struct EzSoundVoiceObservation {
+    EzSoundVoiceRecord record{};
+    bool probeAvailable{}, dataNonzero{};
+    bool operator==(const EzSoundVoiceObservation&) const = default;
+};
+
+inline bool parseEzSoundVoiceRecord(std::span<const uint8_t> request, size_t slot,
+                                    EzSoundVoiceRecord& record) {
+    if (request.size() != 0x2000 || slot >= 4) return false;
+    const size_t offset = EzSoundVoiceRecordOffset + slot * EzSoundVoiceRecordSize;
+    if (offset > request.size() || EzSoundVoiceRecordSize > request.size() - offset) return false;
+    auto read32 = [&](size_t at) {
+        return uint32_t(request[at]) | (uint32_t(request[at + 1]) << 8) |
+               (uint32_t(request[at + 2]) << 16) | (uint32_t(request[at + 3]) << 24);
+    };
+    auto read16 = [&](size_t at) {
+        return static_cast<uint16_t>(uint16_t(request[at]) |
+                                     (uint16_t(request[at + 1]) << 8));
+    };
+    EzSoundVoiceRecord parsed{
+        read32(offset), read32(offset + 4), read32(offset + 8),
+        read16(offset + 12), read16(offset + 14), read16(offset + 16),
+        read16(offset + 18), read16(offset + 20), read16(offset + 22)};
+    const bool empty = parsed == EzSoundVoiceRecord{};
+    if (!empty && (!parsed.bufferSize || parsed.source >= EzSoundIopRamSize ||
+                   parsed.bufferSize > EzSoundIopRamSize - parsed.source ||
+                   parsed.ssa >= EzSoundSpuRamSize || parsed.core >= 2 || parsed.voice >= 24))
+        return false;
+    record = parsed;
+    return true;
+}
 
 inline uint32_t ezSoundRpcWord(std::span<const uint8_t> bytes, size_t wordIndex) {
     if (wordIndex > bytes.size() / 4) return 0;

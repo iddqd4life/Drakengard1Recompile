@@ -12,6 +12,8 @@
 #include <string>
 #include <system_error>
 #include <vector>
+#include <utility>
+#include "gs_capture_trace_meta.h"
 
 namespace drakengard {
 
@@ -22,7 +24,7 @@ class GsGeometryCapture {
     std::atomic<bool> requested_{};
     std::atomic<bool> pairedRequested_{};
     bool capturing_{};
-    uint64_t startFrame_{};
+    uint64_t startFrame_{}, orderedRequest_{}, orderedPacketRecords_{};
     std::vector<uint8_t> bytes_;
 
     static void log(const char* message) noexcept {
@@ -57,7 +59,7 @@ class GsGeometryCapture {
         return true;
     }
 
-    bool writeFile(uint64_t endFrame) {
+    bool writeFile(uint64_t endFrame, uint64_t orderedRequest=0) {
         const char* directory = std::getenv("DRAKENGARD_FIELD_CAPTURE_DIR");
         if (!directory || !*directory) {
             log("failed: missing capture directory");
@@ -66,7 +68,7 @@ class GsGeometryCapture {
 
         const std::filesystem::path dir(directory);
         std::filesystem::create_directories(dir);
-        auto path = dir / ("geometry-" + std::to_string(endFrame) + ".bin");
+        auto path = dir / (orderedRequest?"geometry-ordered-"+std::to_string(orderedRequest)+".bin":"geometry-" + std::to_string(endFrame) + ".bin");
         if (std::filesystem::exists(path)) {
             log("failed: output exists; not overwriting");
             return false;
@@ -124,11 +126,12 @@ class GsGeometryCapture {
     }
 
 public:
-    void request() noexcept { requested_.store(true, std::memory_order_release); }
-    void requestPaired() noexcept { pairedRequested_.store(true, std::memory_order_release); }
+    void request() noexcept { if(!gsOrderedGeometryEnabled())requested_.store(true, std::memory_order_release); }
+    void requestPaired() noexcept { if(!gsOrderedGeometryEnabled())pairedRequested_.store(true, std::memory_order_release); }
     bool takePairedRequest() noexcept { return pairedRequested_.exchange(false, std::memory_order_acq_rel); }
 
     void marker(uint64_t frame) noexcept {
+        if(gsOrderedGeometryEnabled())return;
         try {
             if (requested_.exchange(false, std::memory_order_acq_rel)) {
                 begin(frame);
@@ -145,14 +148,46 @@ public:
     }
 
     bool active() const noexcept { return capturing_; }
+    uint64_t orderedPacketRecords()const noexcept{return orderedPacketRecords_;}
+    bool beginOrdered(uint64_t request,uint64_t tick,const std::vector<std::pair<uint32_t,uint64_t>>& seed)noexcept{
+        if(!gsOrderedGeometryEnabled()||capturing_||orderedRequest_||!request||nativeGsExperimentalTainted())return false;
+        try{const auto* dir=std::getenv("DRAKENGARD_FIELD_CAPTURE_DIR");if(!dir||!*dir)return false;
+            const auto path=std::filesystem::path(dir)/("geometry-ordered-"+std::to_string(request)+".bin");if(std::filesystem::exists(path))return false;
+            begin(tick);orderedRequest_=request;
+            // DRKGEO1 extension type4: decoded register seed, not GIF writes.
+            std::vector<uint8_t> payload;payload.reserve(4+seed.size()*12);auto put=[&](uint64_t v,unsigned n){for(unsigned i=0;i<n;++i)payload.push_back(uint8_t(v>>(8*i)));};
+            put(seed.size(),4);for(auto [addr,value]:seed){put(addr,4);put(value,8);}
+            return appendRecord(4,payload.data(),uint32_t(payload.size()));
+        }catch(...){abort("ordered begin failed");orderedRequest_=0;return false;}
+    }
+    bool finishOrdered(uint64_t request,uint64_t tick)noexcept{
+        if(!capturing_||request!=orderedRequest_||tick==startFrame_||nativeGsExperimentalTainted())return false;
+        try{const bool ok=writeFile(tick,request);capturing_=false;orderedRequest_=0;bytes_.clear();return ok;}
+        catch(...){abort("ordered publication failed");orderedRequest_=0;return false;}
+    }
+    void abortOrdered()noexcept{capturing_=false;orderedRequest_=0;bytes_.clear();}
+    bool orderedPacketMetadata(const uint8_t* data,uint32_t size,bool native){
+        // Type5 precedes each packet record, including duplicate native fast-path
+        // records. Record ID is actual frontend hook order, scope issue ID is
+        // independent arbiter provenance; direct/unmapped path explicitly 0.
+        const auto& m=gsCapturePacketMetadata;bool scoped=m.data==data&&m.bytes==size;auto* src=scoped?m.source:nullptr;
+        std::vector<uint8_t> payload;payload.reserve(96+(src?src->count*20:0));auto put=[&](uint64_t v,unsigned n){for(unsigned i=0;i<n;++i)payload.push_back(uint8_t(v>>(8*i)));};
+        put(orderedPacketRecords_,8);put(scoped?m.issue:0,8);put(scoped?m.path:0,4);put(size,4);put(native,4);put(src!=nullptr,4);put(src?src->overflow:0,4);put(src?src->tadr:0,4);put(src?src->chcr:0,4);put(src?src->count:0,4);
+        if(src)for(size_t i=0;i<src->count;++i){const auto& s=src->spans[i];put(s.offset,4);put(s.source,4);put(s.bytes,4);put(s.tag,4);put(s.scratch,4);}
+        const auto k=scoped?m.kick:GsKickOrigin{};put(k.known,4);put(k.submitPc,4);put(k.vuAddress,4);put(k.bytes,4);put(k.issueCycle,8);put(k.submitCycle,8);
+        return appendRecord(5,payload.data(),uint32_t(payload.size()));
+    }
+
 
     void packet(const uint8_t* data, uint32_t size, bool native) noexcept {
+        if(gsOrderedGeometryEnabled())++orderedPacketRecords_;
         if (!capturing_) return;
         try {
             if (!data) {
                 abort("failed: null packet");
                 return;
             }
+            if(orderedRequest_&&!orderedPacketMetadata(data,size,native))return;
             appendRecord(native ? 2u : 1u, data, size);
         } catch (...) {
             abort("failed: capture aborted");

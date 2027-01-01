@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gs_frame_replay.h"
+#include "gs_ordered_capture_runtime.h"
 #include "runtime/gs/gs_frontend.h"
 #include <utility>
 
@@ -13,7 +14,7 @@ inline thread_local GsVBlankInterval* gsDisplayVBlankInterval = nullptr;
 inline thread_local uint64_t gsLatchedHostTick{};
 
 inline void captureGsVBlank(GS& gs, uint64_t tick) {
-    if (!gsFrameReplayCapture.vblankActive()) return;
+    if (!gsFrameReplayCapture.vblankActive()&&!gsOrderedGeometryEnabled()) return;
     struct Restore {
         const uint64_t* previous;
         ~Restore() { gsProducerVBlankTick = previous; }

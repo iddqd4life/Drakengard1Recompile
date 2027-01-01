@@ -307,8 +307,10 @@ void vif1WorkerVu1Parity() {
                           *workerGs, workerMemory.get(), 0, 7, 9, 128);
     });
     worker.waitIdle();
-    worker.stop();
     check(ranOnWorker.load(std::memory_order_acquire), "VIF1 worker VU1 run did not execute on worker");
+    check(worker.queuedCount() == 1 && worker.doneCount() == 1,
+          "VIF1 worker idle wait did not complete its single submitted job");
+    worker.stop();
     const auto workerPackets = takeSubmissions();
     compareRun(*inlineVu, *inlineMemory, *workerVu, *workerMemory,
                inlinePackets, workerPackets, expected);

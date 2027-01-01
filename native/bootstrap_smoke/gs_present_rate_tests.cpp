@@ -71,4 +71,14 @@ int main() {
     check(!transitions.observe(start + 400ms, Rate::Observation{Rate::Mode::HostProgressive, 51, 1}));
     const auto transitionReport = transitions.observe(start + 1s, std::nullopt);
     check(transitionReport && transitionReport->requestFps == 4.0 && transitionReport->sourceFps == 4.0);
+
+    // A repeated source in an intermediate mode breaks the prior mode's interval.
+    Rate repeatedTransition;
+    check(!repeatedTransition.observe(start, Rate::Observation{Rate::Mode::HostTick, 1, 5}));
+    check(!repeatedTransition.observe(start + 10ms, Rate::Observation{Rate::Mode::Live, 1, 1}));
+    check(!repeatedTransition.observe(start + 20ms, Rate::Observation{Rate::Mode::HostTick, 2, 5}));
+    check(!repeatedTransition.observe(start + 30ms, Rate::Observation{Rate::Mode::Live, 2, 2}));
+    const auto repeatedTransitionReport = repeatedTransition.observe(start + 1s, std::nullopt);
+    check(repeatedTransitionReport && !repeatedTransitionReport->frameMsP50 &&
+          !repeatedTransitionReport->frameMsP95 && !repeatedTransitionReport->frameMsMax);
 }

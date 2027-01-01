@@ -34,4 +34,6 @@ private:
     uint32_t m_streamLsn{};
     unsigned m_streamLogs{};
 };
+bool isCdvdStreamStopRequest(uint32_t sid, uint32_t function,
+                             std::span<const uint8_t> arguments);
 }

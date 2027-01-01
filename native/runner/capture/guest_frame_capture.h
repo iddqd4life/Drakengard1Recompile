@@ -9,6 +9,7 @@
 #include <string_view>
 #include "gs_capture_limits.h"
 #include "gs_ppm.h"
+#include "gs_capture_stop_gate.h"
 
 // Observe the GS presentation buffer, excluding host UI. A nonuniform capture
 // after a real GS draw is only a candidate until visually inspected.
@@ -45,7 +46,7 @@ public:
     }
     void enable(GS& gs) { if (!output.empty()) gs.setDebugHistoryPaused(std::getenv("DRAKENGARD_GS_NO_DEBUG_HISTORY") != nullptr); }
     void saveFinal(GS& gs) {
-        if (output.empty()) return;
+        if (output.empty() || drakengard::gsDiagnosticReferenceCaptureStopped()) return;
         std::vector<uint8_t> rgba; uint32_t width{},height{};
         if (!gs.copyLatchedHostPresentationFrame(rgba,width,height) || !width || !height ||
             uint64_t(width)*height*4!=rgba.size()) return;
@@ -57,7 +58,7 @@ public:
         std::cerr << "[guest-frame-final] actual latched GS pixels, visual review required\n";
     }
     void observe(GS& gs) {
-        if (output.empty()) return;
+        if (output.empty() || drakengard::gsDiagnosticReferenceCaptureStopped()) return;
         if (interval && ++frameObservations%interval==0 && periodicSaved<periodicLimit) savePeriodic(gs);
         if (followupSaved) return;
         if (saved && ++framesAfterFirst<120) return;

@@ -5,11 +5,14 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <chrono>
 #include <cmath>
 #include "pad_control_file.h"
+#include "native_auto_field.h"
+#include "native_scene_mode.h"
 #include "direct_input.h"
 #include "game_input.h"
 #include "test_menu.h"
@@ -103,8 +106,10 @@ void applyHostPadControls(const drakengard::ControlSettings& controls) {
     controlSettings = controls;
 }
 
+static bool nativeAutoFieldRequested() { const char* v=std::getenv("DRAKENGARD_NATIVE_AUTO_FIELD"); return v && std::strcmp(v,"1")==0 && drakengard::nativeRenderMode()==drakengard::NativeRenderMode::Exclusive; }
 bool configureHostPadWindow() {
-    if (!std::getenv("DRAKENGARD_PAD_CONTROL")) return false;
+    const auto hidden=std::getenv("DRAKENGARD_DIAGNOSTIC_HIDDEN");
+    if (!std::getenv("DRAKENGARD_PAD_CONTROL") && !(nativeAutoFieldRequested() && hidden && std::strcmp(hidden,"1")==0)) return false;
     unsigned flags=FLAG_WINDOW_ALWAYS_RUN;
     if(hostPadWindowHiddenRequested())flags|=FLAG_WINDOW_HIDDEN|FLAG_WINDOW_UNFOCUSED;
     SetConfigFlags(flags);
@@ -113,7 +118,7 @@ bool configureHostPadWindow() {
 bool hostPadWindowRunsAlways() { return IsWindowState(FLAG_WINDOW_ALWAYS_RUN); }
 bool hostPadWindowHiddenRequested() {
     const auto value=std::getenv("DRAKENGARD_DIAGNOSTIC_HIDDEN");
-    return std::getenv("DRAKENGARD_PAD_CONTROL") && value && std::strcmp(value,"1")==0;
+    return (std::getenv("DRAKENGARD_PAD_CONTROL") || nativeAutoFieldRequested()) && value && std::strcmp(value,"1")==0;
 }
 bool hostPadWindowIsHidden() { return IsWindowState(FLAG_WINDOW_HIDDEN); }
 void finishHostPadWindowConfiguration() {
@@ -230,7 +235,8 @@ void pollVirtualPadInput() {
         for (unsigned i=0;i<12;++i) input.pressure[i]=(input.buttons&(1u<<pressureBits[i]))?0:255;
         static uint16_t previous=0xffff;
         if (input.buttons!=previous) {
-            std::cerr << "[host-pad-control] buttons=0x" << std::hex << input.buttons << std::dec << '\n';
+            // One locked stdio write prevents other runtime logs splitting the ack.
+            std::fprintf(stderr,"[host-pad-control] buttons=0x%04x\n",unsigned(input.buttons));
             previous=input.buttons;
         }
         drakengard::publishVirtualPadInput(input);
@@ -295,7 +301,28 @@ void pollVirtualPadInput() {
     const auto mapped=drakengard::mapInput(controlSettings.activeProfile(),raw);
     VirtualPadInput input; input.connected=true; input.cancelPending=!focused;
     input.buttons=mapped.buttons; input.axes=mapped.axes;
+    static drakengard::NativeAutoFieldRoute autoRoute;
+    const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto autoMask=autoRoute.sample(uint64_t(now),nativeAutoFieldRequested(),
+        drakengard::nativeRenderExclusive(),false,
+        drakengard::nativeAutoFieldSubstate.load(std::memory_order_acquire),
+        drakengard::nativeAutoFieldReached.load(std::memory_order_acquire));
+    if(nativeAutoFieldRequested() && drakengard::nativeAutoFieldReached.load(std::memory_order_acquire)) {
+        static unsigned handoffPolls=0;
+        static uint16_t lastPhysical=0xffff;
+        if(handoffPolls==0) std::cerr << "[native-auto-field] handoff physical=1\n";
+        if(handoffPolls<3 || (handoffPolls<12 && input.buttons!=lastPhysical)) {
+            std::cerr << "[native-auto-field] physical-poll=" << handoffPolls
+                      << " buttons=0x" << std::hex << input.buttons << std::dec << '\n';
+            ++handoffPolls;
+        }
+        lastPhysical=input.buttons;
+    }
+    input.buttons &= autoMask;
+    if(autoMask!=0xffff) input.cancelPending=false;
     for (std::size_t i=0;i<input.pressure.size();++i) input.pressure[i]=mapped.pressure[i];
+    if(autoMask!=0xffff) { constexpr unsigned bits[]{5,7,4,6,12,13,14,15,10,11,8,9}; for(unsigned i=0;i<12 && i<input.pressure.size();++i) if(!(autoMask&(1u<<bits[i]))) input.pressure[i]=255; }
     static uint16_t previous=0xffff;
     if (input.buttons!=previous) {
         std::cerr << "[host-pad-input] buttons=0x" << std::hex << input.buttons << std::dec

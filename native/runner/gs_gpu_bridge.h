@@ -2,7 +2,12 @@
 #include "gs_gpu_context.h"
 #include "gs_gpu.h"
 #include "gs_upload_diagnostics.h"
+#include "native_blur_scratch_release.h"
+#include "native_water_retained_overwrite.h"
+#include "native_short_palette_restore.h"
+#include "native_gs_experimental_gate.h"
 #include <mutex>
+#include <exception>
 #include <atomic>
 #include <iostream>
 #include <map>
@@ -125,15 +130,16 @@ struct GpuBridge {
     struct UploadScope {
         GpuBridge& bridge;
         const void* backend;
-        bool tracked;
-        UploadScope(GpuBridge& owner, const void* value, bool hasUpload)
-            : bridge(owner), backend(value), tracked(hasUpload) {}
-        ~UploadScope() noexcept(false) { if (tracked) bridge.afterUpload(backend); }
+        bool tracked;bool* committed{};
+        UploadScope(GpuBridge& owner, const void* value, bool hasUpload,bool* exactCommit=nullptr)
+            : bridge(owner), backend(value), tracked(hasUpload),committed(exactCommit) {}
+        ~UploadScope() noexcept(false) { if (tracked){const bool ok=bridge.afterUpload(backend);if(committed)*committed=ok;} }
     };
 
     void flushPending() { gpuFlush(); }
     bool queueProgressiveSnapshot(const void* backend,uint64_t frame,uint32_t sourceFbp,
                                   uint32_t sourceFbw,uint32_t width,uint32_t height) {
+        if constexpr(hardNativeGraphicsBuild())hardNativeLegacyGpuForbidden("legacy-progressive-queue");
         std::lock_guard lock(queue);
         if (owner.load(std::memory_order_relaxed)!=backend) return false;
         return gpu_detail::queueProgressiveSnapshot(frame,sourceFbp,sourceFbw,width,height);
@@ -145,7 +151,7 @@ struct GpuBridge {
     uint64_t publishGeneration() const noexcept {
         return gpuPublishGeneration.load(std::memory_order_relaxed);
     }
-    void publishPages(const std::bitset<512>& pages, const std::bitset<512>& skipPages = {}) {
+    void publishPages(const std::bitset<512>& pages, const std::bitset<512>& skipPages = {}, ScratchReadbackReason reason=ScratchReadbackReason::Unknown) {
         auto* device = gpu_detail::gpuDeviceIfCreated();
         if (!device || !gpu_detail::vram || (device->gpuNewer & pages).none()) return;
         const auto newer = device->gpuNewer & pages;
@@ -156,7 +162,7 @@ struct GpuBridge {
             gpuPublishGeneration.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        runGpuTask([&]{ publishDevice(device, pages, gpu_detail::vram, skipPages, 0); });
+        runGpuTask([&]{ ScratchReadbackReasonScope scope(reason);publishDevice(device, pages, gpu_detail::vram, skipPages, 0); });
         gpuPublishGeneration.fetch_add(1, std::memory_order_relaxed);
     }
     void publishColorPages() {
@@ -164,13 +170,13 @@ struct GpuBridge {
         if (!device || !gpu_detail::vram) return;
         const auto pages = device->gpuNewerColor;
         if ((device->gpuNewer & pages).none()) return;
-        runGpuTask([&]{ device->publish(pages, gpu_detail::vram); });
+        runGpuTask([&]{ ScratchReadbackReasonScope scope(ScratchReadbackReason::ColorPublish);device->publish(pages, gpu_detail::vram); });
         gpuPublishGeneration.fetch_add(1, std::memory_order_relaxed);
     }
     void publishAllPages() {
         std::bitset<512> all;
         all.set();
-        publishPages(all);
+        publishPages(all,{},ScratchReadbackReason::FullPublish);
     }
     uint64_t deferColorPublication() {
         auto* device = gpu_detail::gpuDeviceIfCreated();
@@ -413,6 +419,13 @@ struct GpuBridge {
         std::lock_guard lock(queue);
         if (owner.load(std::memory_order_relaxed) != backend &&
             (!gpu_detail::ownershipProfileEnabled() || profileOwner != backend)) return false;
+        // A short palette receipt never authorizes a stale page readback.
+        if(gsExperimentalShortPaletteEnabled()&&nativeGsExperimentalTainted()&&tex.cbp==0x2fe0){
+            auto* device=gpu_detail::gpuDeviceIfCreated();
+            if(!device||!device->storageReady||owner.load(std::memory_order_relaxed)!=backend||(pages&gpu_detail::pendingWriteFootprint.bits).any()||(pages&device->gpuNewer).any()){
+                nativeGsExperimentalFail("short palette CLUT GPU ownership would require readback");nativeGsExperimentalRequireHealthy();
+            }
+        }
         bool changed = false;
         if (owner.load(std::memory_order_relaxed) == backend &&
             (pages & gpu_detail::pendingWriteFootprint.bits).any()) {
@@ -421,7 +434,7 @@ struct GpuBridge {
         }
         const auto generationBeforePublish = publishGeneration();
         if (owner.load(std::memory_order_relaxed) == backend)
-            publishPages(pages);
+            publishPages(pages,{},ScratchReadbackReason::Clut);
         changed = changed || publishGeneration() != generationBeforePublish;
         if (gpu_detail::ownershipProfileEnabled() && profileOwner == backend)
             gpu_detail::ownershipProfile.cpuAccess(pages,false);
@@ -440,6 +453,75 @@ struct GpuBridge {
                              x, y, x + 255u, y);
         }
         return source.bits;
+    }
+    // Retain exactly one original destination-independent water draw. A
+    // queue/fence receipt is required before releasing any scratch taint.
+    template<class Lookup>
+    std::optional<WaterOverwriteGpuCommit> submitVerifiedWaterOverwrite(const void* backend,const GSPrimitiveBatch& batch,uint8_t* vram,uint32_t size,const Lookup& lookup,const uint32_t* palette,const WaterOverwritePlan& plan){
+        nativeGsExperimentalRequireHealthy();
+        const auto* test=std::getenv("DRAKENGARD_GS_GPU_TEST_MODE");
+        if(!gsExperimentalWaterOverwriteEnabled()||!nativeGsExperimentalArmed()||!nativeGsExperimentalTainted()||!gsDiagnosticReferenceCaptureStopped()||!plan.valid()||!palette||!vram||size<4u*1024u*1024u||
+           (test&&*test&&std::string_view(test)!="0")||nativeGsExperimentalEnv("DRAKENGARD_GS_GPU_TEST_CYCLE")||nativeGsExperimentalEnv("DRAKENGARD_GS_DISPATCH_SELF_CHECK"))return {};
+        std::lock_guard lock(queue);nativeGsExperimentalRequireHealthy();auto* device=gpu_detail::gpuDeviceIfCreated();
+        if(owner.load(std::memory_order_relaxed)!=backend||gpu_detail::vram!=vram||pendingUploadBackend||!device||!device->storageReady)return {};
+        const auto readbacks=device->readbackCalls;
+        // Flush previously admitted retained work/uploads first. The exact
+        // water command must then be the sole command in the new batch.
+        flushPending();if(device->readbackCalls!=readbacks||!device->storageReady||!gpu_detail::cmds.empty()||!device->uploadEvents.empty())return {};
+        const auto original=waterPhysicalLookup(plan.source.key);
+        if(!original||!original->asset||!waterOverwritePaletteExact(palette,*original->asset))return {};
+        const auto priorDraws=device->drawCount;
+        gpuDraw(batch,vram,size,lookup,palette);
+        if(gpu_detail::cmds.size()!=1||!waterOverwriteGpuCommandExact(gpu_detail::cmds.front(),batch)){
+            // Exactly one isolated unsubmitted batch after flush above. Never
+            // allow shutdown to drain a mismatched private command.
+            gpu_detail::cmds.clear();gpu_detail::sceneStats.reset();
+            gpu_detail::pendingFootprint.bits.reset();gpu_detail::pendingWriteFootprint.bits.reset();return {};
+        }
+        ++submissions;flushPending();
+        runGpuTask([&]{device->barrier(0x2200);if(auto e=device->error())throw std::runtime_error("verified retained water GPU error "+std::to_string(e));});
+        if(!device->storageReady||device->drawCount!=priorDraws+1||device->readbackCalls!=readbacks||(plan.targetPages&~device->gpuNewerColor).any())return {};
+        return WaterOverwriteGpuCommit{plan.source,device->gpuNewerColor&plan.targetPages,true,true,true,true,true,true,true};
+    }
+    // Short CLUT upload: entire target page stale, no pending writes. Stage
+    // fresh deterministic bytes, retain all block taint. Only the exact
+    // 16-word semantic CLUT receipt is allowed to read the written values.
+    bool restoreScratchPalette(const void* backend,const ScratchPalettePlan& p,uint8_t* vram,size_t size){
+        nativeGsExperimentalRequireHealthy();if(!gsExperimentalShortPaletteEnabled()||!nativeGsExperimentalArmed()||!nativeGsExperimentalTainted()||!p.valid()||!vram||size<4u*1024u*1024u)return false;
+        std::lock_guard lock(queue);nativeGsExperimentalRequireHealthy();auto* device=gpu_detail::gpuDeviceIfCreated();
+        if(owner.load(std::memory_order_relaxed)!=backend||gpu_detail::vram!=vram||pendingUploadBackend||!device||!device->storageReady||!scratchPaletteDiscardAllowed(p,p.staleBefore,gpu_detail::pendingWriteFootprint.bits))return false;
+        std::bitset<512> page;page.set(383);const auto priorReadbacks=device->readbackCalls;
+        publishPages(page,page,ScratchReadbackReason::ShortPalette);std::memcpy(vram+383u*8192u,p.page.data(),8192u);queueCpuPages(page);
+        return device->storageReady&&!device->gpuNewer[383]&&!gpu_detail::pendingWriteFootprint.bits[383]&&device->readbackCalls==priorReadbacks;
+    }
+    // Explicit isolated scratch restoration only. The staged full physical
+    // block bytes replace destination independently of old contents. Never
+    // publish/read back a GPU-newer partial page. Preserve clean neighbors
+    // only if host backing is authoritative; otherwise a page may be discarded
+    // only on exact proof every untouched block remains tainted. Zero those
+    // inert bytes deterministically and retain their taint (never release).
+    bool restoreScratchUpload(const void* backend,const NativeScratchOverwritePlan& p,uint8_t* vram,size_t size) {
+        nativeGsExperimentalRequireHealthy();if(!gsExperimentalBlurScratchReleaseEnabled()||!nativeGsExperimentalArmed()||!p.validDiscardProof()||!vram||size<4u*1024u*1024u)return false;
+        std::lock_guard lock(queue);nativeGsExperimentalRequireHealthy();
+        auto* device=gpu_detail::gpuDeviceIfCreated();
+        if(owner.load(std::memory_order_relaxed)!=backend||gpu_detail::vram!=vram||pendingUploadBackend||!device||!device->storageReady)return false;
+        if(!nativeScratchGpuDiscardSafe(p,gpu_detail::pendingWriteFootprint.bits,device->gpuNewer)){
+            std::fprintf(stderr,"[native-blur-scratch-release-reject] transaction=%llu dbp=0x%x dbw=%u dpsm=%u dst=%u,%u extent=%u,%u bytes=%llu fnv=0x%016llx blocks=%zu gpu_partial_pending=%zu gpu_partial_newer=%zu discardable_pages=%zu unsafe_newer_pages=%zu\n",(unsigned long long)p.transaction,p.shape.base,p.shape.bw,p.shape.psm,p.shape.x,p.shape.y,p.shape.w,p.shape.h,(unsigned long long)p.shape.bytes,(unsigned long long)p.payloadFnv,p.shape.blocks.count(),((p.pages&~p.wholePages)&gpu_detail::pendingWriteFootprint.bits).count(),((p.pages&~p.wholePages)&device->gpuNewer).count(),p.discardablePages.count(),((p.pages&~p.wholePages&~p.discardablePages)&device->gpuNewer).count());return false;
+        }
+        if((p.pages&gpu_detail::pendingWriteFootprint.bits).any())flushPending();
+        if(!nativeScratchGpuDiscardSafe(p,gpu_detail::pendingWriteFootprint.bits,device->gpuNewer))return false;
+        const auto discardedNewer=device->gpuNewer&p.discardablePages;
+        // All newer touched pages are wholly overwritten or have no clean
+        // untouched block. Drop ownership without readback; stage fresh zero
+        // for untouched tainted bytes, then the proven actual block values.
+        publishPages(p.pages,p.wholePages|p.discardablePages,ScratchReadbackReason::ScratchRestore);
+        if(!p.writeWithDiscard(vram,size))return false;
+        queueCpuPages(p.pages); // actual ordered immutable CPU upload snapshot
+        for(unsigned page=0;page<512;++page)if(p.discardablePages[page]){
+            const auto mask=p.pageWrittenMask(page);
+            std::fprintf(stderr,"[native-blur-scratch-discard] transaction=%llu page=%u gpu_newer=%u pending_partial=0 overwritten_mask=0x%08x untouched_stale_mask=0x%08x untouched_zeroed=%u\n",(unsigned long long)p.transaction,page,unsigned(discardedNewer[page]),mask,~mask,unsigned(32-std::bitset<32>(mask).count()));
+        }
+        return true;
     }
     // Host uploads can pass queued commands when they do not overlap pending writes.
     bool beforeUpload(const void* backend, uint32_t base, uint32_t bw, uint32_t psm,
@@ -482,7 +564,7 @@ struct GpuBridge {
         std::bitset<512> covered;
         if (known && copied == 0 && pixels >= total)
             covered = gsUploadFullPages(base, std::max(bw, 1u), psm, x, y, width, height);
-        publishPages(upload.bits, covered);
+        publishPages(upload.bits,covered,ScratchReadbackReason::HostUpload);
         if (gpu_detail::ownershipProfileEnabled() && profileOwner == backend)
             gpu_detail::ownershipProfile.cpuAccess(upload.bits,false);
         if ((uploadConflicts + uploadDeferred) % 4096 == 0)
@@ -503,14 +585,16 @@ struct GpuBridge {
             gpu_detail::cmds.size() >= 2048)
             flushPending();
     }
-    void afterUpload(const void* backend) {
+    bool afterUpload(const void* backend) {
         std::lock_guard lock(queue);
-        if (pendingUploadBackend != backend) return;
+        if (pendingUploadBackend != backend) return false;
         const auto pages=pendingUpload.bits;
         pendingUpload.bits.reset();
         pendingUploadBackend=nullptr;
-        if (owner.load(std::memory_order_relaxed) != backend) return;
-        queueCpuPages(pages);
+        if (owner.load(std::memory_order_relaxed) != backend) return false;
+        const auto* device=gpu_detail::gpuDeviceIfCreated();
+        const bool exact=device&&device->storageReady&&gpu_detail::vram&&pages.any();
+        queueCpuPages(pages);return exact;
     }
     void afterCpuWrite(const void* backend, uint32_t base, uint32_t bw, uint32_t psm,
                        uint32_t x, uint32_t y) {
@@ -544,6 +628,10 @@ struct GpuBridge {
     template<class Lookup>
     void submit(const void* backend, const GSPrimitiveBatch& batch, uint8_t* vram,
                 uint32_t size, const Lookup& lookup, const uint32_t* palette=nullptr) {
+#if defined(DRAKENGARD_HARD_NATIVE_GRAPHICS) && DRAKENGARD_HARD_NATIVE_GRAPHICS
+        (void)backend;(void)batch;(void)vram;(void)size;(void)lookup;(void)palette;
+        hardNativeLegacyGpuForbidden("legacy-bridge-submit");
+#else
         std::lock_guard lock(queue);
         const drakengard::GsCpuPhaseScope cpuSubmit(drakengard::GsCpuPhase::BridgeSubmit);
         auto* pending = owner.load(std::memory_order_relaxed);
@@ -583,6 +671,7 @@ struct GpuBridge {
         if (pending != backend)
             gpuPublishGeneration.fetch_add(1, std::memory_order_relaxed);
         owner.store(backend,std::memory_order_release);
+#endif
     }
 };
 inline GpuBridge gpuBridge;

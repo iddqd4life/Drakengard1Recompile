@@ -98,6 +98,48 @@ int main() {
     for(auto byte:response) assert(byte==0);
     assert(!handleEzSoundRpc(2,request,response));
 
+    std::array<uint8_t,0x2000> voices{};
+    const auto putVoice32=[&](size_t slot,size_t at,uint32_t value) {
+        const size_t offset=0x74+slot*0x18+at;
+        for(size_t i=0;i<4;i++) voices[offset+i]=uint8_t(value>>(i*8));
+    };
+    const auto putVoice16=[&](size_t slot,size_t at,uint16_t value) {
+        const size_t offset=0x74+slot*0x18+12+at*2;
+        voices[offset]=uint8_t(value); voices[offset+1]=uint8_t(value>>8);
+    };
+    putVoice32(0,0,0x58500); putVoice32(0,4,0x20000); putVoice32(0,8,0x1c0000);
+    for(size_t i=0;i<6;i++) putVoice16(0,i,std::array<uint16_t,6>{0,0,0xaaa,0x3fff,0x3fff,3}[i]);
+    putVoice32(2,0,0x98500); putVoice32(2,4,0x40000); putVoice32(2,8,0x1e0000);
+    for(size_t i=0;i<6;i++) putVoice16(2,i,std::array<uint16_t,6>{1,0,0xeb3,0x3fff,0,2}[i]);
+    putVoice32(3,0,0xd8500); putVoice32(3,4,0x40000); putVoice32(3,8,0x1e0800);
+    for(size_t i=0;i<6;i++) putVoice16(3,i,std::array<uint16_t,6>{1,1,0xeb3,0,0x3fff,3}[i]);
+    EzSoundVoiceRecord voice{};
+    assert(parseEzSoundVoiceRecord(voices,0,voice));
+    assert(voice.source==0x58500 && voice.bufferSize==0x20000 && voice.ssa==0x1c0000 &&
+           voice.core==0 && voice.voice==0 && voice.pitch==0xaaa &&
+           voice.volumeLeft==0x3fff && voice.volumeRight==0x3fff && voice.rawState==3);
+    assert(parseEzSoundVoiceRecord(voices,1,voice) && voice==EzSoundVoiceRecord{});
+    assert(parseEzSoundVoiceRecord(voices,2,voice));
+    assert(voice.source==0x98500 && voice.bufferSize==0x40000 && voice.ssa==0x1e0000 &&
+           voice.core==1 && voice.voice==0 && voice.pitch==0xeb3 &&
+           voice.volumeLeft==0x3fff && voice.volumeRight==0 && voice.rawState==2);
+    assert(parseEzSoundVoiceRecord(voices,3,voice));
+    assert(voice.source==0xd8500 && voice.bufferSize==0x40000 && voice.ssa==0x1e0800 &&
+           voice.core==1 && voice.voice==1 && voice.pitch==0xeb3 &&
+           voice.volumeLeft==0 && voice.volumeRight==0x3fff && voice.rawState==3);
+    assert(!parseEzSoundVoiceRecord(std::span<const uint8_t>(voices.data(),0x1fff),0,voice));
+    assert(!parseEzSoundVoiceRecord(voices,4,voice));
+    putVoice32(3,0,0x1fe000); putVoice32(3,4,0x2000);
+    assert(parseEzSoundVoiceRecord(voices,3,voice)); // exact IOP RAM end
+    putVoice32(3,0,0x1fe001);
+    assert(!parseEzSoundVoiceRecord(voices,3,voice));
+    putVoice32(3,0,0xd8500); putVoice32(3,4,0x40000); putVoice32(3,8,0x200000);
+    assert(!parseEzSoundVoiceRecord(voices,3,voice));
+    putVoice32(3,8,0x1e0800); putVoice16(3,0,2);
+    assert(!parseEzSoundVoiceRecord(voices,3,voice));
+    putVoice16(3,0,1); putVoice16(3,1,24);
+    assert(!parseEzSoundVoiceRecord(voices,3,voice));
+
     std::array<uint8_t,9> words{1,2,3,4,0x78,0x56,0x34,0x12,9};
     std::array<uint8_t,8> previous{1,2,3,4,4,3,2,1};
     assert(ezSoundRpcWord(words,0)==0x04030201);
@@ -123,21 +165,92 @@ int main() {
     };
     put(4,1); put(8,0x48500); put(12,0x5010); put(16,16);
     EzSoundUpload upload{};
-    assert(parseEzSoundUpload(descriptor,upload));
+    assert(parseEzSoundUpload(descriptor,upload)==EzSoundUploadResult::Valid);
     assert(upload.state==1 && upload.source==0x48500 &&
            upload.destination==0x5010 && upload.size==16);
-    assert(!parseEzSoundUpload(std::span<const uint8_t>(descriptor.data(),19),upload));
-    put(4,13); assert(!parseEzSoundUpload(descriptor,upload));
-    put(4,1); put(16,15); assert(!parseEzSoundUpload(descriptor,upload));
+    // Recorded PAL upload descriptors use the same fields and consecutive SPU
+    // destinations; keep this evidence-based check separate from RPC decoding.
+    put(4,1); put(8,0x48500); put(12,0x5010); put(16,0x10000);
+    assert(parseEzSoundUpload(descriptor,upload)==EzSoundUploadResult::Valid);
+    assert(upload.state==1 && upload.source==0x48500 &&
+           upload.destination==0x5010 && upload.size==0x10000);
+    put(4,2); put(12,0x15010); put(16,0x3da0);
+    assert(parseEzSoundUpload(descriptor,upload)==EzSoundUploadResult::Valid);
+    assert(upload.state==2 && upload.source==0x48500 &&
+           upload.destination==0x15010 && upload.size==0x3da0);
+    assert(parseEzSoundUpload(std::span<const uint8_t>(descriptor.data(),19),upload)==EzSoundUploadResult::Invalid);
+    put(4,0); assert(parseEzSoundUpload(descriptor,upload)==EzSoundUploadResult::NotUpload);
+    put(4,10); assert(parseEzSoundUpload(descriptor,upload)==EzSoundUploadResult::NotUpload);
+    put(4,1); put(16,1); assert(parseEzSoundUpload(descriptor,upload)==EzSoundUploadResult::NotUpload);
+    put(4,13); assert(parseEzSoundUpload(descriptor,upload)==EzSoundUploadResult::NotUpload);
+    put(4,14); put(16,16);
+    assert(parseEzSoundUpload(descriptor,upload)==EzSoundUploadResult::Invalid);
+    put(4,1); put(16,15); assert(parseEzSoundUpload(descriptor,upload)==EzSoundUploadResult::Invalid);
+
+    std::array<uint8_t,0x2000> lateDescriptor{};
+    const auto putLate=[&](size_t at,uint32_t value) {
+        for(size_t i=0;i<4;i++) lateDescriptor[at+i]=uint8_t(value>>(i*8));
+    };
+    putLate(4,0x1d); putLate(8,0x48500); putLate(12,0x120e70); putLate(16,0x4c20);
+    putLate(0x14,0); putLate(0x18,0xf);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Valid);
+    assert(upload.state==0x1d && upload.source==0x48500 &&
+           upload.destination==0x120e70 && upload.size==0x4c20);
+    putLate(4,0x1e); putLate(12,0x125a90); putLate(16,0xe4a0);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Valid);
+    assert(upload.state==0x1e && upload.destination==0x125a90 && upload.size==0xe4a0);
+    putLate(4,0x2a); putLate(12,0x130000); putLate(16,16);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Valid);
+    assert(upload.state==0x2a && upload.destination==0x130000 && upload.size==16);
+    putLate(4,0x2b); putLate(12,0x130010); putLate(16,0x20);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Valid);
+    putLate(4,0xa); assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Valid);
+    putLate(4,0x2a); putLate(12,0x130011);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Invalid);
+    putLate(12,0x130010); putLate(16,15);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Invalid);
+    putLate(16,0x10010);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Invalid);
+    putLate(16,16); putLate(12,0x1ffff0);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Valid);
+    putLate(12,0x1ffff0); putLate(16,0x20);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Invalid);
+    putLate(12,0x130010); putLate(8,0x48510);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Invalid);
+    putLate(8,0x48500); putLate(0,1);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Invalid);
+    putLate(0,0); putLate(0x14,1);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Invalid);
+    putLate(0x14,0); putLate(0x18,0);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::Invalid);
+    putLate(0x18,0xf); putLate(4,0);
+    assert(parseEzSoundUpload(lateDescriptor,upload)==EzSoundUploadResult::NotUpload);
+    putLate(4,0x2a);
+    assert(parseEzSoundUpload(std::span<const uint8_t>(lateDescriptor.data(),0x1fff),upload)==
+           EzSoundUploadResult::Invalid);
 
     EzSoundAudioProducer audio;
     audio.noteRpcCall();
+    put(4,1); put(16,16);
+    audio.noteUploadRequest(parseEzSoundUpload(descriptor,upload));
+    put(4,0); audio.noteUploadRequest(parseEzSoundUpload(descriptor,upload));
+    put(4,1); put(16,1); audio.noteUploadRequest(parseEzSoundUpload(descriptor,upload));
+    put(4,14); put(16,16); audio.noteUploadRequest(parseEzSoundUpload(descriptor,upload));
+    put(4,1);
+    put(16,16); audio.noteUploadRequest(parseEzSoundUpload(
+        std::span<const uint8_t>(descriptor.data(),19),upload));
+    audio.noteInvalidSource();
+    audio.noteReadFailure();
+    audio.noteRejectedUpload();
     std::array<uint8_t,16> frame{};
     for(size_t i=2;i<frame.size();i++) frame[i]=0x11;
     assert(audio.upload(1,0x5010,frame));
     assert(audio.upload(1,0x5010,frame)); // repeated RPC upload is idempotent
     assert(audio.calls()==1 && audio.uploadCalls()==2 &&
            audio.decodedFrames()==1 && audio.decodedSamples()==28);
+    assert(audio.function0Requests()==5 && audio.nonUploadRequests()==2 &&
+           audio.invalidUploadDescriptors()==2 && audio.invalidSources()==1 &&
+           audio.readFailures()==1 && audio.rejectedUploads()==1 && audio.identicalUploads()==1);
     assert(audio.nonzeroSamples()==28 && audio.activeStreams()==1);
     std::vector<std::array<int32_t,2>> output;
     auto sink=[&](std::array<int32_t,2> sample) { output.push_back(sample); };
@@ -145,7 +258,21 @@ int main() {
     audio.advance(294912000/1000,sink);
     assert(!output.empty() && output[0][0]>0 && output[0][0]==output[0][1]);
     assert(audio.activeStreams()==0 && audio.underruns()>0);
+    audio.reset();
+    assert(audio.calls()==0 && audio.uploadCalls()==0 && audio.decodedFrames()==0 &&
+           audio.function0Requests()==0 && audio.nonUploadRequests()==0 &&
+           audio.invalidUploadDescriptors()==0 && audio.invalidSources()==0 &&
+           audio.readFailures()==0 && audio.rejectedUploads()==0 && audio.identicalUploads()==0);
     assert(!audio.upload(0,0,frame) && !audio.upload(1,0x200000,frame));
+    EzSoundAudioProducer lateAudio;
+    std::vector<uint8_t> lateBytes(0x4c20);
+    for(size_t i=2;i<lateBytes.size();i+=16) lateBytes[i]=0x11;
+    assert(lateAudio.upload(0x2a,0x130000,lateBytes));
+    assert(lateAudio.upload(0x2b,0x130000,lateBytes));
+    assert(lateAudio.uploadCalls()==2 && lateAudio.decodedFrames()==0x4c20/16 &&
+           lateAudio.identicalUploads()==1);
+    assert(lateAudio.upload(0x2c,0x130010,lateBytes));
+    assert(!lateAudio.upload(0,0x130000,frame));
 }
 '''
         with tempfile.TemporaryDirectory() as temp:
@@ -303,23 +430,47 @@ int main() {
         self.assertIn("audioEnabled", SOURCE)
         self.assertIn("readIopMemory(upload.source", SOURCE)
         self.assertIn("parseEzSoundUpload", SOURCE)
+        for token in ("DRAKENGARD_AUDIO_PROBE", "parseEzSoundVoiceRecord",
+                      "request.size()==0x2000", "ezSoundVoiceLogs>=64",
+                      "ezSoundVoicePrevious={}", "ezSoundVoiceSeen={}"):
+            self.assertIn(token, SOURCE)
         self.assertIn("ezSoundAudio.advance(cycles", SOURCE)
+        for token in ("noteUploadRequest", "noteInvalidSource", "noteReadFailure",
+                      "noteRejectedUpload", "function0Requests", "nonUploadRequests",
+                      "invalidUploadDescriptors", "invalidSources", "readFailures",
+                      "rejectedUploads", "identicalUploads"):
+            self.assertIn(token, SOURCE)
 
     def test_ezsound_diagnostic_capture_is_opt_in_and_bounded(self):
         for token in ('"DRAKENGARD_EZSOUND_DUMP"', 'std::filesystem::temp_directory_path',
-                      'max_records=128', 'records_ < 128', 'elapsed_us=',
+                      'max_records=128', 'records_ >= 128', 'elapsed_us=',
                       'ee_payload_source=', 'ee_response_destination=',
                       'function0Summaries_ < 128', 'rawRecords_ >= 8',
                       'pointerRecords_ < 4', 'EZSRAW2', 'Drakengard-EzSound-',
                       '-raw.bin', 'full_request', 'pointer_probes',
                       'probeEzSoundPointers', '0x10000u',
-                      'writeEzSoundRpcBufferSummary'):
+                       'writeEzSoundRpcBufferSummary'):
             self.assertIn(token, TRANSPORT)
+
+    def test_ezsound_dump_skip_is_strict_and_keeps_one_bounded_window(self):
+        dump = TRANSPORT[TRANSPORT.index("class EzSoundRpcDump"):TRANSPORT.index("class RuntimeBackend")]
+        self.assertIn('"DRAKENGARD_EZSOUND_DUMP_SKIP"', dump)
+        self.assertIn("std::from_chars(skipSetting, end, skip_)", dump)
+        self.assertIn("parsed.ec != std::errc{} || parsed.ptr != end", dump)
+        self.assertIn("if (!enabled_ || records_ >= 128) return 0;", dump)
+        self.assertIn("return rpcCalls_ > skip_ ? rpcCalls_ : 0;", dump)
+        self.assertIn("rpc_ordinal=", dump)
+        self.assertIn("nextCaptureOrdinal()", TRANSPORT)
+        self.assertIn("const bool capture = rpcOrdinal != 0;", TRANSPORT)
+        self.assertIn("rawRecords_ >= 8", dump)
+        self.assertIn("pointerRecords_ < 4", dump)
 
     def test_ezsound_silent_probe_is_hidden_and_opt_in(self):
         for token in ('"DRAKENGARD_AUDIO_PROBE"', 'audioProbeRequested && controlled && hostPadWindowHiddenRequested()',
                       'setCooperativeAudioSink', '[ezsound-audio-probe]',
-                      'getEzSoundAudioStats', 'first_nonzero_frame',
+                      'getEzSoundAudioStats', 'first_nonzero_frame', 'function0_requests',
+                      'non_upload_requests', 'invalid_upload_descriptors', 'invalid_sources',
+                      'read_failures', 'rejected_uploads', 'upload_calls', 'identical_uploads',
                       'state.audioProbe.report()'):
             self.assertIn(token, MAIN)
         probe_setup = MAIN[MAIN.index('if (audioProbe)'):MAIN.index('if (volume && !controlled)')]
