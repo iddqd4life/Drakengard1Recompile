@@ -1,5 +1,6 @@
 #pragma once
 #include "native_scene_mode.h"
+#include "hard_native_failure.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -12,9 +13,9 @@ namespace drakengard {
 inline void hardNativeLegacyIngress(const char* stage,unsigned prim,unsigned elements) {
 #if defined(DRAKENGARD_HARD_NATIVE_GRAPHICS) && DRAKENGARD_HARD_NATIVE_GRAPHICS
     static std::atomic<uint64_t> count{};const auto n=count.fetch_add(1,std::memory_order_relaxed)+1;
-    static const bool fail=[](){const auto* v=std::getenv("DRAKENGARD_HARD_NATIVE_REQUIRE_NO_GS_PRIMITIVE");return v&&v[0]=='1'&&!v[1];}();
+    const bool fail=hardNativeStrictEnabled();
     if(n<=16||n%100000==0||fail)std::fprintf(stderr,"[hard-native-legacy-ingress] stage=%s prim=%u elements=%u events=%llu raster_compiled=0 transport_retired=0\n",stage,prim,elements,(unsigned long long)n);
-    if(fail)throw std::runtime_error("hard native graphics encountered unretired legacy primitive transport");
+    if(fail)hardNativeFail(stage,"hard native graphics encountered unretired legacy primitive transport");
 #else
     (void)stage;(void)prim;(void)elements;
 #endif

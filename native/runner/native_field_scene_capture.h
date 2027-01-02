@@ -3,6 +3,7 @@
 #include "native_quality_source.h"
 #include "native_pause_source.h"
 #include "native_pause_menu_source.h"
+#include "native_loading_live.h"
 #include "native_terrain_scene_bundle.h"
 #include "native_sky_assets.h"
 #include "native_title_clear_correlation.h"
@@ -43,7 +44,7 @@ class NativeFieldSceneCapture {
     std::array<uint8_t,4> clearRgba_{};bool liveClearSeen_{},liveClearBad_{};
     std::optional<NativeFieldEnvPlan> nativeEnv_;
     bool terrainSelectorSeen_{},terrainSelectorBad_{},terrainSelectorEmpty_{},terrainEndClear_{},cinematicBypassSeen_{};
-    uint32_t cinematicObject_{};bool pauseSimpleRequired_{};
+    uint32_t cinematicObject_{},pauseSimpleOwner_{};uint64_t pauseLoadingStamp_{};bool pauseSimpleRequired_{};
     NativeTitleClearDescriptor terrainClearStart_{};
     static NativeTitleClearDescriptor sourceClear(const uint8_t* mem)noexcept{if(!mem)return {};const auto b=std::span<const uint8_t>(mem,0x2000000);return {nativeHudU32(b,0x4f57d0+0xfe8),nativeHudU32(b,0x4f57d0+0x1040),nativeHudU32(b,0x4f57d0+0x1044),nativeHudU64(b,0x4f57d0+0xff8)};}
     static bool emptyTerrainEnabled()noexcept{static const bool on=[](){const char* q=std::getenv("DRAKENGARD_NATIVE_CINEMATIC_EMPTY_TERRAIN");return q&&q[0]=='1'&&!q[1];}();return on&&nativeSkyRuntimeAssetsEnabled()&&nativeRenderExclusive();}
@@ -96,13 +97,13 @@ public:
             if(font_.archive){glyphs_.begin(id);enemyBars_.begin(id);playerHealth_.begin(id);}
             if(!nativeHudOtLive.begin(id)){nativeTerrainSceneBridge.abort(id);hud_.abort(id);glyphs_.abort(id);enemyBars_.abort(id);playerHealth_.abort(id);return false;}
             if(nativeParticleLinesEnabled())nativeParticleLineCollector.begin(id);
-            active_=id;enemyBarSolidReceipt_.reset();nativeEnv_.reset();liveClearSeen_=liveClearBad_=false;terrainSelectorSeen_=terrainSelectorBad_=terrainSelectorEmpty_=terrainEndClear_=cinematicBypassSeen_=false;cinematicObject_=0;pauseSimpleRequired_=false;return true;
+            active_=id;enemyBarSolidReceipt_.reset();nativeEnv_.reset();liveClearSeen_=liveClearBad_=false;terrainSelectorSeen_=terrainSelectorBad_=terrainSelectorEmpty_=terrainEndClear_=cinematicBypassSeen_=false;cinematicObject_=pauseSimpleOwner_=0;pauseLoadingStamp_=0;pauseSimpleRequired_=false;return true;
         }catch(...){nativeTerrainSceneBridge.abort(id);hud_.abort(id);glyphs_.abort(id);enemyBars_.abort(id);playerHealth_.abort(id);return false;}
     }
     void notePrimaryScene(const uint8_t* ram,uint64_t id,uint32_t object)noexcept{
         if(nativeQualityDirectory()&&ram&&object==0x3b4c20u){const auto b=std::span<const uint8_t>(ram,0x2000000);nativeQualityNoteSource(4,nativeHudU32(b,object+4),nativeHudU32(b,object+0x7c),nativeHudU32(b,object+0x84),id);}
         nativePauseMenuSource.primary(ram,id,object);nativePauseCapture.join(ram,id,object);
-        if(nativePauseSimpleEnabled()&&ram&&object==0x3b4c20u){const auto b=std::span<const uint8_t>(ram,0x2000000);pauseSimpleRequired_=nativePauseMenuOwner(object,nativeHudU32(b,object+4),nativeHudU32(b,object+0x7c),nativeHudU32(b,object+0x84));}
+        if(nativePauseSimpleEnabled()&&ram&&object==0x3b4c20u){const auto b=std::span<const uint8_t>(ram,0x2000000);pauseSimpleRequired_=nativePauseMenuOwner(object,nativeHudU32(b,object+4),nativeHudU32(b,object+0x7c),nativeHudU32(b,object+0x84));if(id==active_){pauseSimpleOwner_=pauseSimpleRequired_?object:0u;pauseLoadingStamp_=nativeLoadingScopeStamp();}}
         if(!active_||id!=active_||!emptyTerrainEnabled()||!ram||!nativeHudRange(object,0x8c,0x2000000))return;
         const auto b=std::span<const uint8_t>(ram,0x2000000);const std::array<uint32_t,4> sample{object,nativeHudU32(b,object+4),nativeHudU32(b,object+0x7c),nativeHudU32(b,object+0x88)};
         if(sample[1]==3)cinematicObject_=object;
@@ -245,7 +246,7 @@ public:
             auto skyAsset=liveSky?(sky?sky->asset:std::shared_ptr<const NativeSkyAsset>{}):sky_;
             auto gradient=nativeFieldGradientSceneCollector.latest();if(gradient&&gradient->frameId!=id)gradient.reset();
             NativeFieldSceneStage staged{id,nativeTerrainSceneBridge.latest(),hud_.latest(),thisMerged,sky,skyAsset,water_,thisGlyph,clearRgba_,gradient,thisBars,std::move(blur),thisHealth,std::move(otPlan),std::move(particleLines),cinematicBypassSeen_&&emptySource,nativePauseCapture.joined(id)};
-            staged.sun=std::move(sun);staged.pauseSimple=nativePauseMenuSource.joined(id);
+            staged.sun=std::move(sun);staged.pauseSimple=nativePauseMenuSource.joined(id);if(staged.pauseSimple&&pauseLoadingStamp_==nativeLoadingScopeStamp()&&!(pauseLoadingStamp_&1u)){staged.pausePrimaryOwner=pauseSimpleOwner_;staged.pauseLoadingStamp=pauseLoadingStamp_;}
             if(nativeEnv_&&staged.terrain&&nativeFieldEnvPlanMatchesHost(*nativeEnv_,id,staged.terrain->viewport.x,staged.terrain->viewport.y,staged.terrain->viewport.width,staged.terrain->viewport.height,staged.clearRgba))staged.nativeEnv=nativeEnv_;
             else if(nativeEnv_){static uint64_t count{};if(++count<=8||count%256==0)std::fprintf(stderr,"[native-display-env-consumer-reject] frame=%llu source=publication reason=host-mismatch\n",(unsigned long long)id);}
             if(!nativeFieldScenePublication.stage(std::move(staged)))nativeFieldScenePublication.discard(id);

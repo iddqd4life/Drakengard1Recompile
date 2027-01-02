@@ -2,6 +2,7 @@
 // Diagnostic-only registry, never used to authorize raster omission.
 #include "gs_capture_trace_mode.h"
 #include "gs_dma_source.h"
+#include "hard_native_vif_path2_source.h"
 #include "native_water_vif1_path2.h"
 #include "gs_path1_capture.h"
 #include "native_gs_experimental_gate.h"
@@ -16,7 +17,7 @@
 #include <utility>
 namespace drakengard {
 struct GsCapturePacketMetadata {
-    uint64_t issue{};uint32_t path{},bytes{};const uint8_t* data{};GsDmaSource* source{};GsKickOrigin kick{};const WaterVifMap* waterPath2{};
+    uint64_t issue{};uint32_t path{},bytes{};const uint8_t* data{};GsDmaSource* source{};GsKickOrigin kick{};const WaterVifMap* waterPath2{};const HardVifDirectSource* hardPath2{};
 };
 // Only semantic proof/token registry remains alive after main omission in
 // the explicit blur trial. Raw geometry/capture/readback gates stay closed.
@@ -24,13 +25,14 @@ inline bool gsBlurProofAccessAllowed()noexcept {return !nativeGsExperimentalFata
 inline std::atomic<uint64_t> gsCapturePacketIssueSequence{};
 inline thread_local GsCapturePacketMetadata gsCapturePacketMetadata{};
 class GsCapturePacketMetadataScope {
-    GsCapturePacketMetadata previous_{};bool active_{};GsDmaSource* source_{};std::shared_ptr<const WaterVifMap> waterPath2_;
+    GsCapturePacketMetadata previous_{};bool active_{};GsDmaSource* source_{};std::shared_ptr<const WaterVifMap> waterPath2_;std::shared_ptr<const HardVifDirectSource> hardPath2_;
 public:
     GsCapturePacketMetadataScope(unsigned path,const uint8_t* data,uint32_t bytes,const GsKickOrigin& kick){
         if(!gsCapturePacketProvenanceEnabled()||!gsBlurProofAccessAllowed())return;
         active_=true;previous_=gsCapturePacketMetadata;source_=path==3?findGsDmaSource(data,bytes):nullptr;
         if(path==2&&gsWaterPhysicalTraceEnabled())waterPath2_=takeWaterPath2(data,bytes);
-        gsCapturePacketMetadata={gsCapturePacketIssueSequence.fetch_add(1,std::memory_order_relaxed)+1,path,bytes,data,source_,kick,waterPath2_.get()};
+        if(path==2&&hardNativeIngressProvenanceEnabled())hardPath2_=hardVifTakeDirect(data,bytes);
+        gsCapturePacketMetadata={gsCapturePacketIssueSequence.fetch_add(1,std::memory_order_relaxed)+1,path,bytes,data,source_,kick,waterPath2_.get(),hardPath2_.get()};
     }
     ~GsCapturePacketMetadataScope(){if(active_){if(source_)source_->active=false;gsCapturePacketMetadata=previous_;}}
 };

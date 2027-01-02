@@ -7,6 +7,7 @@
 #include "native_terrain_render_reservation_backend.h"
 #include "native_water_ready_trace.h"
 #include "native_title_preview_renderer.h"
+#include "native_hud_title_sampling.h"
 #include "native_story_menu_renderer.h"
 #include "native_title_cutover.h"
 #include "native_scene_mode.h"
@@ -59,13 +60,52 @@ struct State {
     std::chrono::steady_clock::time_point firstPresented{};
     std::chrono::steady_clock::time_point lastNativeRate{};
     uint64_t lastNativeFrame{},nativeFrames{},lastNativeRateFrames{};
+    NativeFieldScenePublication::PausePanelLease pausePanelLease;
+    uint64_t pauseLoadingStamp{},lastPresentedPanelFrame{};
+    const NativeTerrainRenderReservationBackend* pauseNormalBackend{}; // exact lease's already accepted normal owner
+
     NativePhaseSnapshot lastNativePhases{}; GsGifWaitSnapshot lastNativeGifWait{};
 };
 
+// Only the raster queue orders writes/recycling after an actual window
+// consumer fence. Under the boot target contract, a failed GL wait cannot
+// silently become a release receipt.
+inline bool orderPreviewConsumer(State& preview){
+    if(!preview.consumerFence)return true;
+    const auto wait=load<WaitSync>("glWaitSync");const auto del=load<DeleteSync>("glDeleteSync");
+    using GetError=uint32_t(*)();
+    const auto error=(nativeBootEnvTargets.provisionedOnRaster()||nativeTitleModalGlyphSourceGpuReady())?load<GetError>("glGetError"):nullptr;
+    if(error&&error()){hardNativeMarkFatal("native-source-consumer-prior-gl-error");return false;}
+    wait(preview.consumerFence,0,UINT64_MAX);
+    if(error&&error()){hardNativeMarkFatal("native-source-consumer-wait");return false;}
+    del(preview.consumerFence);preview.consumerFence=nullptr;return true;
+}
 inline std::timed_mutex textureOwner;
 inline State& state() {
     static State value;
     return value;
+}
+
+// UI calls this only on the raster owner. Retain one exact candidate until
+// admitted/presented, invalidated, or its bounded lease expires. A newer
+// coherent same-scope publication cannot reset a pending GPU fence.
+inline void clearPausePanelLease(State& preview)noexcept{
+    preview.pausePanelLease={};preview.pauseLoadingStamp=0;preview.pauseNormalBackend=nullptr;
+    native_model_pass_detail::discardNativePausePanelAdmission(native_model_pass_detail::state());
+}
+inline std::shared_ptr<const NativeFieldScenePublished> selectPausePanel(State& preview,const std::shared_ptr<const NativeFieldScenePublished>& live){
+    const auto loadingStamp=nativeLoadingScopeStamp();
+    if((loadingStamp&1u)||!live){clearPausePanelLease(preview);return {};}
+    if(preview.pausePanelLease&&preview.pauseLoadingStamp==loadingStamp){
+        const auto& pinned=preview.pausePanelLease.publication();
+        if((pinned==live||(pinned->frameId>preview.lastPresentedPanelFrame&&native_model_pass_detail::state().pausePanelAdmission!=NativePausePanelAdmission::Rejected))&&nativeFieldScenePublication.admitPausePanel(preview.pausePanelLease).accepted)
+            return pinned;
+    }
+    clearPausePanelLease(preview);
+    auto lease=nativeFieldScenePublication.acquirePausePanel();
+    if(!lease||lease.publication()->frameId<preview.lastPresentedPanelFrame||lease.publication()->pauseLoadingStamp!=loadingStamp||nativeLoadingScopeStamp()!=loadingStamp)return {};
+    preview.pauseLoadingStamp=loadingStamp;preview.pausePanelLease=std::move(lease);
+    return preview.pausePanelLease.publication();
 }
 
 } // namespace native_model_preview_detail
@@ -74,8 +114,11 @@ struct NativeModelPreparedPreview {
     std::unique_lock<std::timed_mutex> textureLease;
     uint32_t texture{};
     native_model_preview_detail::Sync readyFence{};
-    uint64_t frameId{},storyEpoch{};
+    uint64_t frameId{},storyEpoch{},bootEnvEpoch{};uint32_t titleDirectGlyphs{},titleDirectGlyphGroups{};bool titleDirectSolid{};
     std::shared_ptr<const NativeFieldScenePublished> range10Publication;bool envBaselineApplied{};
+    NativeFieldScenePublication::PausePanelLease pausePanelLease;
+    uint64_t pauseLoadingStamp{};
+    NativePausePanelAdmission pausePanelAdmission{NativePausePanelAdmission::Ready};
     std::unique_ptr<NativeTerrainRenderReservationBackend::Consumer> independent;
     std::vector<NativeGroundBloodPresentedGroup> groundBloodProof;std::vector<NativeLinePresentReceipt> lineProof;
     bool continuous{},cinematicProof{},pauseSimpleProof{}; std::optional<NativePreparedTraceMailbox::Prepared> trace;std::optional<NativeWaterReadyMailbox::Prepared> waterTrace; std::shared_ptr<const NativeTitleLiveFrame> title;std::shared_ptr<const NativeStoryMenuFrame> story;
@@ -123,6 +166,19 @@ inline void nativeWaterReadyTracePresented(const NativeModelPreparedPreview& pre
 }
 inline void nativePreparedTracePresented(const NativeModelPreparedPreview& prepared)noexcept {
     using namespace native_model_preview_detail;
+    if(prepared.bootEnvEpoch){const auto command=prepared.title?prepared.title->bootEnv:prepared.story?prepared.story->bootEnv:std::optional<NativeBootEnvCommand>{};if(command&&prepared.texture){static uint64_t last{};if(last!=prepared.bootEnvEpoch){last=prepared.bootEnvEpoch;std::fprintf(stderr,"[native-boot-env-target-presented] serial=%llu epoch=%llu color=%u native_only=1 exact_same_target=1\n",(unsigned long long)command->key.serial,(unsigned long long)prepared.bootEnvEpoch,prepared.texture);}}else hardNativeMarkFatal("boot-target-present-identity");}
+    if(prepared.titleDirectGlyphs||prepared.titleDirectGlyphGroups){
+        if(!prepared.continuous||!prepared.texture||!prepared.title||!prepared.title->ui||!prepared.title->ui->modal||prepared.bootEnvEpoch){hardNativeMarkFatal("title-card-text-present-owner");return;}
+        const auto& m=*prepared.title->ui->modal;uint32_t expected=0;for(const auto& r:m.directGlyphRanges)expected+=r.count;
+        if(expected!=prepared.titleDirectGlyphs||m.directGlyphRanges.size()!=prepared.titleDirectGlyphGroups){hardNativeMarkFatal("title-card-text-present-shape");return;}
+        static uint64_t last{};if(last!=prepared.title->source.cycle){last=prepared.title->source.cycle;std::fprintf(stderr,m.directGlyphRanges.front().kind==NativeTitleModalGlyphKind::DirectCardFormattedText?"[native-title-card-formatter-presented] frame=%llu cycle=%llu color=%u groups=%u glyphs=%u native_only=1 exact_target=1\n":"[native-title-card-text-presented] frame=%llu cycle=%llu color=%u groups=%u glyphs=%u native_only=1 exact_target=1\n",(unsigned long long)m.frameId,(unsigned long long)last,prepared.texture,prepared.titleDirectGlyphGroups,prepared.titleDirectGlyphs);}
+    }
+    if(prepared.titleDirectSolid){
+        if(!prepared.continuous||!prepared.texture||!prepared.title||!prepared.title->ui||!prepared.title->ui->modal||!prepared.title->ui->modal->solidGpu||prepared.bootEnvEpoch){hardNativeMarkFatal("title-card-solid-present-owner");return;}
+        const auto& p=*prepared.title->ui->modal->solidGpu;
+        if(!nativeTitleModalSolidGpuPlanValid(p)||p.frame!=prepared.title->ui->frameId){hardNativeMarkFatal("title-card-solid-present-shape");return;}
+        static uint64_t last{};if(last!=prepared.title->source.cycle){last=prepared.title->source.cycle;std::fprintf(stderr,"[native-title-card-solid-presented] frame=%llu cycle=%llu color=%u source=2c1624 caller=%x terminal_return=%u native_only=1 exact_target=1\n",(unsigned long long)p.frame,(unsigned long long)last,prepared.texture,p.caller,p.terminalReturn);}
+    }
     if(prepared.cinematicProof&&prepared.continuous&&!prepared.title&&!prepared.story&&nativeCinematicProofEnabled()){
         static uint64_t last{};if(prepared.frameId!=last){last=prepared.frameId;std::fprintf(stderr,"[native-cinematic-present] frame=%llu source=1411d8 level=1 native_only=1\n",(unsigned long long)prepared.frameId);}
     }
@@ -153,10 +209,14 @@ inline void nativePreparedTracePresented(const NativeModelPreparedPreview& prepa
 inline bool renderNativeTerrainSourceTask(const std::shared_ptr<const NativeFieldScenePublished>& pub)noexcept{
     using namespace native_model_preview_detail;
     if(!nativeTerrainSourceTaskEnabled()||!pub||!pub->coherent()||!nativeRenderExclusive()||nativeLoadingOwnsPresent()||nativeFieldScenePublication.latestLive()!=pub)return false;
+    // This entry is called synchronously from the EE source task. Panel GPU
+    // admission belongs exclusively to UI raster work; no lease, GPU task,
+    // or GPU readiness credit is acquired on this path for such frames.
+    if(native_model_pass_detail::needsNativePausePanelAdmission(pub->pauseSimple.get()))return false;
     NativeFieldSourceTaskProfile timing(pub->frameId);
     try{std::unique_lock<std::timed_mutex> lease(textureOwner,std::defer_lock);bool owns=false;{NativeFieldSourceTaskProfile::Scope measure(timing,NativeFieldSourceTaskProfile::Lease);owns=nativeTerrainFacingDynamicEnabled()?lease.try_lock_for(std::chrono::milliseconds(30)):lease.try_lock();}if(!owns){++nativeTerrainDynamicTaskBusy;return false;}
-      bool ready=false;{NativeFieldSourceTaskProfile::Scope raster(timing,NativeFieldSourceTaskProfile::RasterTotal);runGpuTask([&]{if(auto* backend=nativeTerrainPreparedBackend.load(std::memory_order_acquire);backend&&!backend->admitNormalOnRaster(pub))return;auto& preview=state();const auto wait=load<WaitSync>("glWaitSync");const auto del=load<DeleteSync>("glDeleteSync");
-        if(preview.consumerFence){NativeFieldSourceTaskProfile::Scope measure(timing,NativeFieldSourceTaskProfile::ConsumerWait);wait(preview.consumerFence,0,UINT64_MAX);del(preview.consumerFence);preview.consumerFence=nullptr;}
+      bool ready=false;{NativeFieldSourceTaskProfile::Scope raster(timing,NativeFieldSourceTaskProfile::RasterTotal);runGpuTask([&]{if(auto* backend=nativeTerrainPreparedBackend.load(std::memory_order_acquire);backend&&!backend->admitNormalOnRaster(pub))return;auto& preview=state();const auto del=load<DeleteSync>("glDeleteSync");
+        if(preview.consumerFence){NativeFieldSourceTaskProfile::Scope measure(timing,NativeFieldSourceTaskProfile::ConsumerWait);if(!orderPreviewConsumer(preview))return;}
         const auto pauseTaskFail=[&](const char* what){if(pub->pauseSimple){static uint64_t n{};static const char* prev{};const bool changed=prev!=what;prev=what;if(++n<=16||changed||n%120==0)std::fprintf(stderr,"[native-pause-gpu-task-reject] frame=%llu branch=%u reason=%s\n",(unsigned long long)pub->frameId,pub->pauseSimple->branch,what);}};
         {NativeFieldSourceTaskProfile::Scope measure(timing,NativeFieldSourceTaskProfile::Render);if(!renderNativeModelTexture(pub)){pauseTaskFail("render");return;}if(native_model_pass_detail::state().range10RenderedPublication!=pub){pauseTaskFail("publication-mismatch");return;}}
         auto fence=load<FenceSync>("glFenceSync")(0x9117,0);if(!fence){pauseTaskFail("fence-create");return;}load<Flush>("glFlush")();
@@ -175,25 +235,56 @@ inline NativeModelPreparedPreview prepareNativeModelPreview() {
     result.continuous=nativeSceneContinuousEnabled();
     auto& preview=state();preview.passCalled=true;
     runGpuTask([&]{
-        const auto waitSync=load<WaitSync>("glWaitSync");const auto deleteSync=load<DeleteSync>("glDeleteSync");
-        if(preview.consumerFence){waitSync(preview.consumerFence,0,UINT64_MAX);deleteSync(preview.consumerFence);preview.consumerFence=nullptr;}
+        if(!orderPreviewConsumer(preview))return;
+        // No prior sampler, or actual glWaitSync above ordered this raster queue's
+        // next writes after the window consumer. The loan release path receives
+        // that proof only from this raster entry.
+        const bool priorConsumerOrdered=preview.consumerFence==nullptr;
         const bool loading=nativeMode&&nativeLoadingOwnsPresent();
-        if(loading){auto menu=renderNativeStoryMenuTexture(true);if(menu.texture){result.texture=menu.texture;result.story=std::move(menu.frame);result.storyEpoch=menu.epoch;result.continuous=true;}if(!result.texture)return;}
-        if(!loading&&nativeRenderMode()!=NativeRenderMode::Field&&nativeTitlePreviewEnabled()&&!nativeGsExperimentalTainted()&&!nativeGsExperimentalFatal()){auto title=renderNativeTitlePreviewTexture();if(title.texture&&(nativeMode||nativeTitlePresentEnabled())){result.texture=title.texture;result.title=std::move(title.frame);result.continuous=nativeMode;}}
-        if(!result.texture&&nativeMode&&nativeStoryMenuEnabled()){auto menu=renderNativeStoryMenuTexture();if(menu.texture){result.texture=menu.texture;result.story=std::move(menu.frame);result.storyEpoch=menu.epoch;result.continuous=true;}}
+        if(loading){clearPausePanelLease(preview);auto menu=renderNativeStoryMenuTexture(true,priorConsumerOrdered);if(menu.texture){result.texture=menu.texture;result.story=std::move(menu.frame);result.storyEpoch=menu.epoch;result.bootEnvEpoch=menu.bootEnvEpoch;result.continuous=true;}if(!result.texture)return;}
+        if(!loading&&nativeRenderMode()!=NativeRenderMode::Field&&nativeTitlePreviewEnabled()&&!nativeGsExperimentalTainted()&&!nativeGsExperimentalFatal()){auto title=renderNativeTitlePreviewTexture(priorConsumerOrdered);if(title.bootEnvBlocked)return;if(title.texture&&(nativeMode||nativeTitlePresentEnabled())){result.texture=title.texture;result.title=std::move(title.frame);result.bootEnvEpoch=title.bootEnvEpoch;result.titleDirectGlyphs=title.directGlyphs;result.titleDirectGlyphGroups=title.directGlyphGroups;result.titleDirectSolid=title.directSolid;result.continuous=nativeMode;}}
+        if(!result.texture&&nativeMode&&nativeStoryMenuEnabled()){auto menu=renderNativeStoryMenuTexture(false,priorConsumerOrdered);if(menu.bootEnvBlocked)return;if(menu.texture){result.texture=menu.texture;result.story=std::move(menu.frame);result.storyEpoch=menu.epoch;result.bootEnvEpoch=menu.bootEnvEpoch;result.continuous=true;}}
         if(!result.texture&&(nativeMode||enabled())){
-            if(auto* backend=nativeTerrainPreparedBackend.load(std::memory_order_acquire);backend&&result.continuous){
-                const auto pub=nativeFieldScenePublication.latestLive();if(!pub)return;
-                if(auto independent=backend->takePreparedOnRaster(pub)){
-                    result.texture=independent->lease().target.color;result.frameId=independent->lease().key.frame;result.readyFence=independent->producerFence();result.range10Publication=pub;
-                    result.groundBloodProof=independent->takeBlood();result.lineProof=independent->takeLines();result.pauseSimpleProof=independent->pause();result.cinematicProof=independent->cinematic();result.independent=std::move(independent);
-                    return; // exact producer fence and metadata, no second renderer or old credit
+            auto live=result.continuous?nativeFieldScenePublication.latestLive():std::shared_ptr<const NativeFieldScenePublished>{};
+            auto* backend=result.continuous?nativeTerrainPreparedBackend.load(std::memory_order_acquire):nullptr;
+            if(result.continuous&&!live){clearPausePanelLease(preview);return;}
+            if(live&&native_model_pass_detail::needsNativePausePanelAdmission(live->pauseSimple.get())){
+                const auto pinned=selectPausePanel(preview,live);
+                if(!pinned){result.pausePanelAdmission=NativePausePanelAdmission::Rejected;return;}
+                // Respect any independent reservation; this family never
+                // starts GPU validation on the independent/source owner.
+                // Claim this exact normal owner once. The reservation's
+                // normalFrame watermark permanently excludes later independent
+                // ownership of the pinned generation. Do not retry its old
+                // frame against a newer independentStartedFrame watermark.
+                if(backend&&preview.pauseNormalBackend!=backend){
+                    if(!backend->admitNormalOnRaster(pinned)){clearPausePanelLease(preview);return;}
+                    preview.pauseNormalBackend=backend;
                 }
-                if(!backend->admitNormalOnRaster(pub))return;
-                result.texture=renderNativeModelTexture(pub);
-            }else result.texture=renderNativeModelTexture();
+                result.texture=renderNativeModelTexture(pinned);
+            }else{
+                if(preview.pausePanelLease)clearPausePanelLease(preview);
+                if(backend){
+                    if(auto independent=backend->takePreparedOnRaster(live)){
+                        native_model_pass_detail::discardNativePausePanelAdmission(native_model_pass_detail::state());
+                        result.texture=independent->lease().target.color;result.frameId=independent->lease().key.frame;result.readyFence=independent->producerFence();result.range10Publication=live;
+                        result.groundBloodProof=independent->takeBlood();result.lineProof=independent->takeLines();result.pauseSimpleProof=independent->pause();result.cinematicProof=independent->cinematic();result.independent=std::move(independent);
+                        return; // exact producer fence and metadata, no second renderer or old credit
+                    }
+                    if(!backend->admitNormalOnRaster(live))return;
+                }
+                result.texture=renderNativeModelTexture(live);
+            }
         }
-        if(!result.texture)return;
+        auto& pass=native_model_pass_detail::state();
+        if(result.title||result.story)clearPausePanelLease(preview);
+        else result.pausePanelAdmission=pass.pausePanelAdmission;
+        if(!result.texture)return; // Pending/Rejected are not prepared textures.
+        if(!result.title&&!result.story&&pass.fieldRenderedPublication&&native_model_pass_detail::needsNativePausePanelAdmission(pass.fieldRenderedPublication->pauseSimple.get())){
+            if(pass.pausePanelAdmission!=NativePausePanelAdmission::Ready||!preview.pausePanelLease||
+                preview.pausePanelLease.publication()!=pass.fieldRenderedPublication){result.texture=0;return;}
+            result.pausePanelLease=preview.pausePanelLease;result.pauseLoadingStamp=preview.pauseLoadingStamp;
+        }
         result.frameId=result.title?result.title->ui->frameId:(result.story?result.story->frame:native_model_pass_detail::state().fieldFrame);
         if(!result.title&&!result.story){result.groundBloodProof=nativeGroundBloodPrepareProof(result.frameId);result.lineProof=nativeLinePrepareProof(result.frameId);}
         result.pauseSimpleProof=nativePauseSimpleEnabled()&&!result.title&&!result.story&&result.frameId&&native_model_pass_detail::state().pauseSimpleProofFrame==result.frameId;
@@ -231,7 +322,26 @@ inline bool drawPreparedNativeModelPreview(NativeModelPreparedPreview& prepared,
     struct ReleaseTextureLease{std::unique_lock<std::timed_mutex>& lease;~ReleaseTextureLease(){if(lease.owns_lock())lease.unlock();}} releaseTextureLease{prepared.textureLease};
     if(!prepared.texture||!prepared.readyFence)return false;
     if(prepared.independent&&nativeFieldScenePublication.latestLive()!=prepared.independent->publication()){cancelPreparedNativeModelPreview(prepared);return false;}
+    NativeFieldScenePublication::PausePanelLeaseAdmission panelAdmission{};
+    if(prepared.pausePanelLease){
+        panelAdmission=nativeFieldScenePublication.admitPausePanel(prepared.pausePanelLease);
+        if(prepared.pausePanelAdmission!=NativePausePanelAdmission::Ready||!panelAdmission.permitsActualFrame(prepared.pausePanelLease,prepared.frameId,state().lastPresentedPanelFrame)||
+            nativeLoadingScopeStamp()!=prepared.pauseLoadingStamp||
+            nativeTitleLiveMailbox.latest()||nativeStoryMenuMailbox.acquire().frame){
+            cancelPreparedNativeModelPreview(prepared);return false;
+        }
+    }
     if(prepared.title&&!nativeTitleLiveMailbox.isCurrent(prepared.title)){cancelPreparedNativeModelPreview(prepared);return false;}
+    if(prepared.titleDirectGlyphs||prepared.titleDirectGlyphGroups){
+        uint32_t expected=0;const auto* m=prepared.title&&prepared.title->ui&&prepared.title->ui->modal?&*prepared.title->ui->modal:nullptr;
+        if(m)for(const auto& r:m->directGlyphRanges)expected+=r.count;
+        if(!m||!prepared.continuous||prepared.bootEnvEpoch||!nativeTitleModalGlyphSourceGpuReady()||expected!=prepared.titleDirectGlyphs||m->directGlyphRanges.size()!=prepared.titleDirectGlyphGroups){hardNativeMarkFatal("title-card-text-consumer-identity");cancelPreparedNativeModelPreview(prepared);return false;}
+    }
+    if(prepared.titleDirectGlyphs&&prepared.title&&prepared.title->ui&&prepared.title->ui->modal&&!prepared.title->ui->modal->directGlyphRanges.empty()&&prepared.title->ui->modal->directGlyphRanges.front().kind==NativeTitleModalGlyphKind::DirectCardFormattedText&&(!prepared.titleDirectSolid||!nativeTitleModalGlyphFormatterRequested()||!nativeTitleModalSolidSourceGpuReady())){hardNativeMarkFatal("title-card-formatter-consumer-owner");cancelPreparedNativeModelPreview(prepared);return false;}
+    if(prepared.titleDirectSolid){
+        const auto* m=prepared.title&&prepared.title->ui&&prepared.title->ui->modal?&*prepared.title->ui->modal:nullptr;
+        if(!m||!m->solidGpu||!prepared.continuous||prepared.bootEnvEpoch||!nativeTitleModalSolidSourceGpuReady()||!nativeTitleModalSolidGpuPlanValid(*m->solidGpu)||m->solidGpu->frame!=prepared.title->ui->frameId){hardNativeMarkFatal("title-card-solid-consumer-identity");cancelPreparedNativeModelPreview(prepared);return false;}
+    }
     const bool loadingFrame=prepared.story&&prepared.story->producer==NativeLoadingSource;
     if(nativeLoadingOwnsPresent()!=loadingFrame){cancelPreparedNativeModelPreview(prepared);return false;}
     NativeStoryMenuMailbox::Admission storyAdmission{};
@@ -239,8 +349,13 @@ inline bool drawPreparedNativeModelPreview(NativeModelPreparedPreview& prepared,
     auto& preview=state();const uint32_t texture=prepared.texture;
     if(prepared.range10Publication&&!prepared.independent){const auto status=load<ClientWaitSync>("glClientWaitSync")(prepared.readyFence,0,1000000u);nativeDisplayEnvReadyFence(prepared.range10Publication,prepared.envBaselineApplied,status);nativeRange10GpuReady(prepared.range10Publication,status);}
     if(prepared.title&&gsTitleCutoverEnabled()){const auto status=load<ClientWaitSync>("glClientWaitSync")(prepared.readyFence,0,5000000u);if(status==0x911au||status==0x911cu)nativeTitleCutoverReady.gpuReady(prepared.title);}
+    using GetGpuError=uint32_t(*)();const auto gpuError=(prepared.titleDirectGlyphs||prepared.titleDirectSolid)?load<GetGpuError>("glGetError"):nullptr;
+    if(gpuError&&gpuError()){hardNativeMarkFatal("title-card-text-consumer-prior-error");cancelPreparedNativeModelPreview(prepared);return false;}
     load<WaitSync>("glWaitSync")(prepared.readyFence,0,UINT64_MAX);
-    load<DeleteSync>("glDeleteSync")(prepared.readyFence);prepared.readyFence=nullptr;if(prepared.independent&&!prepared.independent->producerConsumed())throw std::runtime_error("Invalid native source producer fence transfer");
+    const bool waitFailed=gpuError&&gpuError();
+    load<DeleteSync>("glDeleteSync")(prepared.readyFence);prepared.readyFence=nullptr;
+    if(waitFailed){hardNativeMarkFatal("title-card-text-consumer-wait");return false;}
+    if(prepared.independent&&!prepared.independent->producerConsumed())throw std::runtime_error("Invalid native source producer fence transfer");
     if(screenWidth<=0.f||screenHeight<=0.f)return false;
     const bool continuous=prepared.continuous;
     constexpr float width = native_model_pass_detail::kTargetWidth;
@@ -273,6 +388,15 @@ inline bool drawPreparedNativeModelPreview(NativeModelPreparedPreview& prepared,
         if (!preview.consumerFence) throw std::runtime_error("Could not fence native model preview consumer");
         load<Flush>("glFlush")();
     }
+    if(prepared.pausePanelLease){
+        if(panelAdmission.queued&&preview.lastPresentedPanelFrame!=prepared.frameId){
+            static uint64_t n{};if(++n<=32||n%120==0)std::fprintf(stderr,
+                "[native-pause-panel-lease-present] frame=%llu current=%llu root=%x actual_older_frame=1\n",
+                (unsigned long long)prepared.frameId,(unsigned long long)panelAdmission.currentFrame,
+                prepared.pausePanelLease.publication()->pauseSimple->root);
+        }
+        preview.lastPresentedPanelFrame=prepared.frameId;
+    }
     if(continuous) nativeAutoFieldPresented(prepared.title&&prepared.title->ui ? unsigned(prepared.title->ui->substate) : (prepared.story?254u:255u));
     if(prepared.story){
         if(storyAdmission.queued){static unsigned reports{};if(reports++<32||reports%120==0)std::fprintf(stderr,"[native-story-queue-present] frame=%llu source_cycle=%llu latest=%llu epoch=%llu producer=%x state=%u mode=%u actual_older_frame=1\n",(unsigned long long)prepared.frameId,(unsigned long long)prepared.story->cycle,(unsigned long long)storyAdmission.currentFrame,(unsigned long long)prepared.storyEpoch,prepared.story->producer,prepared.story->state,prepared.story->mode);}
@@ -286,7 +410,7 @@ inline bool drawPreparedNativeModelPreview(NativeModelPreparedPreview& prepared,
         // Opt-in regression receipt after the actual native texture reaches the window.
         static const bool traceAnimation=[] {const char* v=std::getenv("DRAKENGARD_NATIVE_TITLE_ANIMATION_TRACE");return v&&v[0]=='1'&&v[1]=='\0';}();
         if(traceAnimation&&ui.substate==6&&ui.pressMode<=2&&ui.pressRow>=52&&ui.pressRow<=59){static uint64_t lastFrame{};if(ui.frameId!=lastFrame){lastFrame=ui.frameId;std::fprintf(stderr,"[native-title-animation-present] frame=%llu sourceMode=%u sourceRow=%u draws=%zu sprites=%zu glyphs=%zu glyph_attempts=%zu sentinels=%zu\n",(unsigned long long)ui.frameId,unsigned(ui.pressMode),ui.pressRow,ui.ordered->draws.size(),ui.sprites,ui.glyphAttempts-ui.sentinels,ui.glyphAttempts,ui.sentinels);}}
-        if(ui.substate==NativeLogoSubstate){const auto& d=ui.ordered->draws.front();static uint32_t previous=UINT32_MAX;if(d.entryIndex!=previous){previous=d.entryIndex;std::fprintf(stderr,"[native-logo-present] frame=%llu row=%u alpha=%.4f native_draws=1 direct=%u\n",(unsigned long long)ui.frameId,d.entryIndex,d.rect.rgbaScale[3],unsigned(d.sourceFunction==0x2e1604u));}}
+        if(ui.substate==NativeLogoSubstate){const auto& d=ui.ordered->draws.front();static uint32_t previous=UINT32_MAX;if(d.entryIndex!=previous){previous=d.entryIndex;uint8_t rawAlpha{};if(nativeHudDirectLogoRawAlpha(d,rawAlpha))std::fprintf(stderr,"[native-logo-present] frame=%llu row=%u alpha_raw=%u native_draws=1 direct=1\n",(unsigned long long)ui.frameId,d.entryIndex,unsigned(rawAlpha));else std::fprintf(stderr,"[native-logo-present] frame=%llu row=%u alpha_scale=%.4f native_draws=1 direct=0\n",(unsigned long long)ui.frameId,d.entryIndex,d.rect.rgbaScale[3]);}}
         static unsigned transitionSeen=0;
         if(ui.substate>=3&&ui.substate<=5&&!(transitionSeen&(1u<<ui.substate))){
             transitionSeen|=1u<<ui.substate;
@@ -340,7 +464,7 @@ inline NativeQualityScene nativeQualityPreparedScene(const NativeModelPreparedPr
     const auto c=u.clear.rgba();const auto& d=u.modal->composed->draws;
     s.authoredBlank=std::max({c[0],c[1],c[2]})<=8&&d.size()==1&&d[0].sourceFunction==0x2e8874u;
   }}
-  if(u.substate==NativeLogoSubstate&&u.ordered&&u.ordered->draws.size()==1){const auto& d=u.ordered->draws.front();s.alphaMilli=int(std::lround(1000*d.rect.rgbaScale[3]));const auto c=u.clear.rgba();s.authoredBlank=s.alphaMilli<=10&&std::max({c[0],c[1],c[2]})<=8;}
+  if(u.substate==NativeLogoSubstate&&u.ordered&&u.ordered->draws.size()==1){const auto& d=u.ordered->draws.front();s.alphaMilli=nativeHudTitleAlphaMilli(d);const auto c=u.clear.rgba();s.authoredBlank=s.alphaMilli>=0&&s.alphaMilli<=10&&std::max({c[0],c[1],c[2]})<=8;}
  }else if(p.story){const auto& u=*p.story;s.domain=u.producer==NativeLoadingSource?3:(u.producer==NativeTitleTransferSource||u.producer==NativeTitleCallSource)?1:2;s.state=u.state;s.mode=u.mode;s.aux=u.producer;s.draws=u.ordered?uint32_t(u.ordered->draws.size()):0;s.authoredBlank=u.authoredBlank||(s.domain==3&&!u.mode&&!s.draws);}
  else{s.domain=4;const auto source=nativeQualityCurrentSource();if(source.domain==4&&source.frame==p.frameId){s.state=source.state;s.mode=source.mode;s.aux=source.aux;}}
  return s;
@@ -387,13 +511,10 @@ inline void releaseNativeModelPreview() {
     if ((!enabled()&&!nativeTitlePreviewEnabled()&&nativeRenderMode()==NativeRenderMode::Default) || !preview.passCalled) return; if(gsNativePreparedTraceEnabled()){if(auto del=reinterpret_cast<DeleteSync>(gpuProc("glDeleteSync")))for(auto& q:preview.preparedFences)if(q.fence){del(q.fence);q={};}} if(gsWaterReadyTraceEnabled()){if(auto del=reinterpret_cast<DeleteSync>(gpuProc("glDeleteSync")))for(auto& q:preview.waterPreparedFences)if(q.fence){del(q.fence);q={};}}
 
     runGpuTask([&] {
-        if (preview.consumerFence) {
-            load<WaitSync>("glWaitSync")(preview.consumerFence, 0, UINT64_MAX);
-            load<DeleteSync>("glDeleteSync")(preview.consumerFence);
-            preview.consumerFence = nullptr;
-        }
-        if(nativeTitlePreviewEnabled())releaseNativeTitlePreviewTexture();
-        releaseNativeStoryMenuTexture();
+        if(!orderPreviewConsumer(preview))return;
+        clearPausePanelLease(preview);preview.lastPresentedPanelFrame=0;
+        if(nativeTitlePreviewEnabled())releaseNativeTitlePreviewTexture(preview.consumerFence==nullptr);
+        releaseNativeStoryMenuTexture(preview.consumerFence==nullptr);
         if(enabled()||nativeRenderMode()!=NativeRenderMode::Default)releaseNativeModelTexture();
     });
     preview.passCalled = false;

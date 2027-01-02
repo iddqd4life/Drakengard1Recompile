@@ -30,6 +30,7 @@ class NativeDisplayEnvStage0Audit {
   t_={};
  }
 public:
+ void abandonForBoot()noexcept{t_={};} // separate boot audit has no prior field credit
  uint64_t completed()const noexcept{return completed_;}uint64_t rejected()const noexcept{return rejected_;}
  void root(const uint8_t* mem,uint32_t pc,uint32_t object)noexcept{++gen_;root_=object_=0;if(pc!=0x27f4f8u)return;auto s=readNativeDisplayObjectSnapshot(ram(mem),object);if(!s||s->root<0x10000u||(s->root&15u)||s->root>0x2000000u-164u*16u)return;root_=s->root;object_=object;}
  void begin(const uint8_t* mem,uint64_t frame,uint32_t object,uint32_t sp,uint32_t ra)noexcept{

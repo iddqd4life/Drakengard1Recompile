@@ -171,6 +171,10 @@ struct State {
     NativeTerrainDomainPlan terrainDomain59Cache;
     uint64_t range10Frame{};std::shared_ptr<const NativeFieldScenePublished> range10RenderedPublication;NativeTerrainProofFacing terrainProofFacing;
     NativeHudSceneRenderer hudRenderer;
+    // The exact immutable publication remains pinned until admission is
+    // resolved or superseded. No result can be transferred to another frame.
+    std::shared_ptr<const NativeFieldScenePublished> pausePanelCandidate,fieldRenderedPublication;
+    NativePausePanelAdmission pausePanelAdmission{NativePausePanelAdmission::Ready};
     NativeHudEnemyBarRenderer enemyBarRenderer;
     NativeParticleLineRenderer particleLineRenderer;
     NativeSpParticleRenderer spParticleRenderer;
@@ -199,6 +203,15 @@ inline State& state() {
     return value;
 }
 
+inline bool needsNativePausePanelAdmission(const NativePauseSimpleFrame* pause) noexcept {
+    return pause&&pause->branch!=1; // branch 1 has options only, no panel
+}
+inline void discardNativePausePanelAdmission(State& pass) noexcept {
+    pass.hudRenderer.discardPausePanelAdmission();
+    pass.pausePanelCandidate.reset();
+    pass.pausePanelAdmission=NativePausePanelAdmission::Ready;
+}
+
 inline void release(State& pass) {
     const Gl& gl = glApi();
     if (pass.depth) gl.deleteRenderbuffers(1, &pass.depth);
@@ -210,6 +223,8 @@ inline void release(State& pass) {
     pass.impostorRenderer.shutdown();
     pass.terrainRenderer.shutdown();
     pass.hudRenderer.shutdown();
+    pass.pausePanelCandidate.reset();pass.fieldRenderedPublication.reset();
+    pass.pausePanelAdmission=NativePausePanelAdmission::Ready;
     pass.enemyBarRenderer.shutdown();pass.particleLineRenderer.shutdown();pass.spParticleRenderer.shutdown();
     pass.skyRenderer.shutdown();pass.sunRenderer.shutdown();
     pass.gradientRenderer.shutdown();
@@ -372,6 +387,25 @@ inline bool drawFieldSnapshot(State& pass,const NativeFieldSnapshot& f,NativeTer
             return rejectBlur("pre-effect enemy marker/bar order incomplete or unverified");
         if(activeBlur&&playerHealthPlan&&playerHealthPlan->beforeMergedOrdinal<preBlurPrefix)return rejectBlur("player health unexpectedly precedes blur");
     }
+    // Graphics-owner, pre-frame gate. No FBO allocation, clear, target
+    // binding, or draw may occur until all panel/compass source evidence
+    // was checked by the GPU. Pending is not a rejected source or a frame.
+    if(needsNativePausePanelAdmission(pauseSimple)){
+        std::string admissionError;
+        pass.pausePanelAdmission=pass.hudRenderer.admitPausePanels(pauseSimple->draws,&admissionError);
+        if(pass.pausePanelAdmission!=NativePausePanelAdmission::Ready){
+            pass.fieldFrame=0;
+            static uint64_t pendingCount{},rejectedCount{};
+            const bool pending=pass.pausePanelAdmission==NativePausePanelAdmission::Pending;
+            auto& count=pending?pendingCount:rejectedCount;
+            if(++count<=16||count%120==0)std::fprintf(stderr,
+                "[native-pause-panel-admission] frame=%llu branch=%u generation=%llu status=%s detail=%s\n",
+                (unsigned long long)pauseSimple->primary,pauseSimple->branch,
+                (unsigned long long)pauseSimple->generation,pending?"pending":"rejected",admissionError.c_str());
+            return false;
+        }
+    }else discardNativePausePanelAdmission(pass);
+
     if(!pass.texture)createTarget(pass);
     GlState restore;const auto& gl=glApi();gl.bindFramebuffer(kFramebuffer,pass.framebuffer);
     const auto& viewport=f.terrain->viewport;if(nativeEnv&&!nativeFieldEnvPlanMatchesHost(*nativeEnv,f.terrain->frameId,viewport.x,viewport.y,viewport.width,viewport.height,f.clearRgba))return pauseFail("typed-env-host-mismatch");
@@ -747,6 +781,15 @@ inline uint32_t renderNativeModelTexture(const std::shared_ptr<const NativeField
     uint64_t invalidated=0;
     const auto published=exact?exact:(continuous?nativeFieldScenePublication.latestLive(&invalidated):nativeFieldScenePublication.latest());
     auto& pass=independent?*independent:state();
+    const bool panel=published&&needsNativePausePanelAdmission(published->pauseSimple.get());
+    // An independent one-shot reservation treats false as terminal; it does
+    // not yet have the pending-admission lifecycle. Never start admission
+    // there or pretend that a source-side GPU credit has been earned.
+    if(!panel||pass.pausePanelCandidate!=published)discardNativePausePanelAdmission(pass);
+    if(panel&&independent){
+        pass.fieldFrame=0;pass.fieldRenderedPublication.reset();
+        pass.pausePanelAdmission=NativePausePanelAdmission::Rejected;return 0;
+    }
     if(continuous){
         const bool available=published&&published->coherent()&&
             std::chrono::steady_clock::now()-published->publishedAt<std::chrono::milliseconds(1500);
@@ -763,8 +806,10 @@ inline uint32_t renderNativeModelTexture(const std::shared_ptr<const NativeField
     }
     if(published&&published->coherent()&&(!continuous||std::chrono::steady_clock::now()-published->publishedAt<std::chrono::milliseconds(1500))) {
         if(pass.terrainRejectedFrame==published->frameId||pass.blurRejectedFrame==published->frameId||pass.worldOtRejectedFrame==published->frameId||pass.hudOtRejectedFrame==published->frameId)return 0;
-        if(pass.fieldFrame==published->frameId&&pass.texture){if(pass.range10RenderedPublication!=published)pass.range10RenderedPublication.reset();if(gsNativePreparedTraceEnabled()&&pass.traceRenderedPublication!=published)pass.traceRenderedPublication.reset();if(gsWaterReadyTraceEnabled()&&pass.waterTraceRenderedPublication!=published){pass.waterTraceRenderedPublication.reset();pass.waterSubmitTrace={};}return pass.texture;} if(gsNativePreparedTraceEnabled())pass.traceRenderedPublication.reset();if(gsWaterReadyTraceEnabled())pass.waterTraceRenderedPublication.reset();
+        if(pass.fieldFrame==published->frameId&&pass.fieldRenderedPublication==published&&pass.texture&&(!panel||(pass.pausePanelCandidate==published&&pass.pausePanelAdmission==NativePausePanelAdmission::Ready))){if(pass.range10RenderedPublication!=published)pass.range10RenderedPublication.reset();if(gsNativePreparedTraceEnabled()&&pass.traceRenderedPublication!=published)pass.traceRenderedPublication.reset();if(gsWaterReadyTraceEnabled()&&pass.waterTraceRenderedPublication!=published){pass.waterTraceRenderedPublication.reset();pass.waterSubmitTrace={};}return pass.texture;} if(gsNativePreparedTraceEnabled())pass.traceRenderedPublication.reset();if(gsWaterReadyTraceEnabled())pass.waterTraceRenderedPublication.reset();
         try {
+            pass.fieldRenderedPublication.reset();
+            if(panel)pass.pausePanelCandidate=published;
             pass.range10Frame=0;pass.range10RenderedPublication.reset();
             NativeFieldSnapshot field{published->actors,published->terrain,published->baseHud,published->clearRgba};
             NativeFieldSnapshot displayed=field;displayed.hud=published->hud();
@@ -942,9 +987,12 @@ inline uint32_t renderNativeModelTexture(const std::shared_ptr<const NativeField
             if(nativeTerrainRange10DirectEnabled()&&pass.fieldFrame==published->frameId&&pass.range10Frame==published->frameId)pass.range10RenderedPublication=published;
             if(gsNativePreparedTraceEnabled()&&pass.fieldFrame==published->frameId&&pass.blurSubmitted)pass.traceRenderedPublication=published;
             if(gsWaterReadyTraceEnabled()&&pass.fieldFrame==published->frameId&&pass.waterSubmitTrace.count==published->terrain->waterDraws&&!pass.waterSubmitTrace.rejected&&pass.waterSubmitTrace.count)pass.waterTraceRenderedPublication=published;
+            pass.fieldRenderedPublication=published;
             return pass.texture;
-        }catch(const std::exception& e){std::cerr<<"[native-field-scene-pass] "<<e.what()<<'\n';return 0;}
+        }catch(const std::exception& e){if(panel){discardNativePausePanelAdmission(pass);pass.pausePanelAdmission=NativePausePanelAdmission::Rejected;pass.fieldFrame=0;}std::cerr<<"[native-field-scene-pass] "<<e.what()<<'\n';return 0;}
     }
+    discardNativePausePanelAdmission(pass);
+    pass.fieldRenderedPublication.reset();
     // Never present a stale or partial field as a new live native frame.
     if(continuous)return 0;
     const auto scene = nativeActorSceneBridge.latest();

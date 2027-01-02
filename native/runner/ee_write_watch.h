@@ -2,6 +2,7 @@
 
 #include "ps2_runtime.h"
 #include "ee_gif_write_probe.h"
+#include "native_boot_range_ledger.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -103,6 +104,8 @@ void traceEeWatchedWrite(uint8_t* rdram,uint32_t address,uint32_t width,
                                 const R5900Context* context) {
     const uint32_t watched=eeWriteWatchSlot;
     address &= 32u*1024u*1024u-1u; // Same physical RAM aliasing as FAST_WRITE.
+    if(address<NativeBootLedgerEnd&&uint64_t(address)+width>NativeBootLedgerCursor&&nativeBootRangeLedgerEnabled())
+        nativeBootRangeObserveWrite(rdram,address,width,low,high,context?context->pc:0,context?getRegU32(context,31):0,context?getRegU32(context,29):0,reinterpret_cast<uintptr_t>(context));
     auto& gifProbe=eeGifWriteProbe();
     if (gifProbe.matches(address,width))
         gifProbe.observe(address,width,low,high,context?context->pc:0,

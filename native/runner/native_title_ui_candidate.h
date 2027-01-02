@@ -109,6 +109,7 @@ inline bool coherentNativeTitleUiFrame(const NativeTitleUiFrame& f)noexcept{
 }
 class NativeTitleUiBridge {
  NativeHudSceneCollector sprites_;NativeHudGlyphLiveBridge glyphs_;NativeHudBuiltinFont font_;std::shared_ptr<const NativeMenuUiResource> resource_;
+ uint32_t cardDimOuterDiag_{};
  NativeTitleOrder order_;NativeTitleModalCapture modal_;std::thread::id owner_{};uint64_t active_{};uint32_t outerSp_{},titleSp_{},titlePack_{},logoRow_{UINT32_MAX};uint8_t substate_{},logoAlpha_{};bool titleActive_{},titleSeen_{},titleReturned_{},poisoned_{};NativeTitleMainClearState clear_{};
  mutable std::mutex mutex_;std::thread::id producer_{};uint64_t observed_{},lastDisplayCycle_{},lastDescriptorVersion_{};std::shared_ptr<const NativeTitleUiFrame> pending_,latest_;
  bool own()const noexcept{return active_&&owner_==std::this_thread::get_id();}
@@ -121,9 +122,9 @@ public:
  // Called for every observed outer generation, including unsupported ones;
  // never retain stale pending candidate when another frame starts.
  bool beginOuter(uint64_t id,uint32_t pc,uint32_t sp,uint32_t ra,std::span<const uint8_t> ram)noexcept{
-  if(!nativeTitlePreviewEnabled())return false;try{{std::lock_guard l(mutex_);const auto caller=std::this_thread::get_id();if(producer_==std::thread::id{})producer_=caller;if(producer_!=caller||!id||id<=observed_)return false;observed_=id;pending_.reset();}
-   if(active_){abandon();return false;}if(!resource_||!font_.archive||pc!=0x27f774u||ra!=0x2793b0u||sp<0x10020u||sp>=0x2000000u||(sp&15u)||!readNativeTitleMainClearState(ram,NativeTitleManager,clear_))return false;
-   if(!sprites_.begin(id))return false;if(!glyphs_.begin(id)){sprites_.abort(id);return false;}active_=id;owner_=std::this_thread::get_id();outerSp_=sp;titleSp_=titlePack_=0;titleActive_=titleSeen_=titleReturned_=poisoned_=false;order_.reset();modal_.reset(id);logoRow_=UINT32_MAX;logoAlpha_=0;return true;
+  cardDimOuterDiag_=1;if(!nativeTitlePreviewEnabled())return false;try{{std::lock_guard l(mutex_);const auto caller=std::this_thread::get_id();if(producer_==std::thread::id{})producer_=caller;cardDimOuterDiag_=2;if(producer_!=caller||!id||id<=observed_)return false;observed_=id;pending_.reset();}
+   cardDimOuterDiag_=3;if(active_){abandon();return false;}cardDimOuterDiag_=4;if(!resource_||!font_.archive||pc!=0x27f774u||ra!=0x2793b0u||sp<0x10020u||sp>=0x2000000u||(sp&15u)||!readNativeTitleMainClearState(ram,NativeTitleManager,clear_))return false;
+   cardDimOuterDiag_=5;if(!sprites_.begin(id))return false;cardDimOuterDiag_=6;if(!glyphs_.begin(id)){sprites_.abort(id);return false;}cardDimOuterDiag_=0;active_=id;owner_=std::this_thread::get_id();outerSp_=sp;titleSp_=titlePack_=0;titleActive_=titleSeen_=titleReturned_=poisoned_=false;order_.reset();modal_.reset(id);logoRow_=UINT32_MAX;logoAlpha_=0;return true;
   }catch(...){abandon();return false;}}
  bool titleEnter(uint32_t pc,uint32_t object,uint32_t ra,uint32_t sp,std::span<const uint8_t> ram)noexcept{
   if(!own())return false;if(poisoned_||titleSeen_||pc!=0x2e4f00u||object!=NativeTitleObject||ra!=0x150848u||sp>outerSp_-0x20u||(sp&15u)||!nativeHudRange(object,0x19cu,ram.size())||((ram[object+0x10]!=0)&&(ram[object+0x10]!=1||ram[object+0x1c]==17)))return reject(20);
@@ -168,9 +169,50 @@ public:
  bool cardEnter(std::span<const uint8_t> ram,uint32_t object,uint32_t sp,uint32_t ra)noexcept{if(!own())return false;return modal_.beginCard(ram,object,sp,ra);}
  void cardLeave(uint32_t sp,uint32_t ra)noexcept{if(own())modal_.endCard(sp,ra);}
  void cardTextEnd(std::span<const uint8_t> ram,uint32_t sp)noexcept{if(modalActive())modal_.cardTextEnd(ram,sp);}
+ bool cardTextSourceActive()const noexcept{return modal_.cardTextSourceActive();}bool cardTextSourceHasGroups()const noexcept{return modal_.cardTextSourceHasGroups();}
+ bool cardTextSourceBegin(std::span<const uint8_t> r,std::span<const uint32_t,32> g,uint32_t call,const NativeCardTextBankReceipt& bank)noexcept{return modalActive()&&!poisoned_&&!titleSeen_&&!titleActive_&&resource_&&font_.archive&&modal_.cardTextSourceBegin(r,g,call,bank,font_);}
+ bool cardTextSourceWrapperEnter(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.cardTextSourceWrapperEnter(r,g);}
+ bool cardTextSourceGlyphEnter(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.cardTextSourceGlyphEnter(r,g);}
+ bool cardTextSourceGlyphBodySkip(std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.cardTextSourceGlyphBodySkip(g);}
+ bool cardTextSourceGlyphReturn(std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.cardTextSourceGlyphReturn(g);}
+ bool cardTextSourceIteratorReturn(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.cardTextSourceIteratorReturn(r,g);}
+ bool cardTextSourceWrapperReturn(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&font_.archive&&modal_.cardTextSourceWrapperReturn(r,g,font_);}
+ bool cardTextSourceResume(std::span<const uint8_t> r,std::span<const uint32_t,32> g,uint32_t pc)noexcept{return modalActive()&&modal_.cardTextSourceResume(r,g,pc);}
+ bool formatterSourceActive()const noexcept{return modal_.formatterSourceActive();}bool formatterRetainedActive()const noexcept{return modal_.formatterRetainedActive();}
+ bool formatterSourceBegin(std::span<const uint8_t> r,std::span<const uint32_t,32> g,uint32_t call,const NativeCardFormatterAssetReceipt& asset)noexcept{return modalActive()&&!poisoned_&&!titleSeen_&&!titleActive_&&resource_&&font_.archive&&modal_.formatterSourceBegin(r,g,call,asset,font_);}
+ bool formatterRetainedBegin(std::span<const uint8_t> r,std::span<const uint32_t,32> g,uint32_t call,const NativeCardFormatterAssetReceipt& asset)noexcept{return modalActive()&&!poisoned_&&!titleSeen_&&!titleActive_&&resource_&&font_.archive&&modal_.formatterRetainedBegin(r,g,call,asset,font_);}
+ bool formatterSourceEnter(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.formatterSourceEnter(r,g);}
+ bool formatterSourceSetup(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.formatterSourceSetup(r,g);}
+ bool formatterSourceIteratorEnter(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.formatterSourceIteratorEnter(r,g);}
+ bool formatterSourceIteratorReturn(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.formatterSourceIteratorReturn(r,g);}
+ bool formatterSourceFooter(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.formatterSourceFooter(r,g);}
+ bool formatterSourceMeasureEnter(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.formatterSourceMeasureEnter(r,g);}
+ bool formatterSourceMeasureReturn(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.formatterSourceMeasureReturn(r,g);}
+ bool formatterSourceReturn(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&font_.archive&&modal_.formatterSourceReturn(r,g,font_);}
+ bool formatterSourceWrapperReturn(std::span<const uint8_t> r,std::span<const uint32_t,32> g)noexcept{return modalActive()&&modal_.formatterSourceWrapperReturn(r,g);}
+ bool formatterSourceResume(std::span<const uint8_t> r,std::span<const uint32_t,32> g,uint32_t pc)noexcept{return modalActive()&&modal_.formatterSourceResume(r,g,pc);}
+ bool formatterRetainedResume(std::span<const uint8_t> r,std::span<const uint32_t,32> g,uint32_t pc)noexcept{return modalActive()&&modal_.formatterRetainedResume(r,g,pc);}
+ void directCardDimDiagnostic(std::span<const uint8_t> ram,std::span<const uint32_t,32> regs,uint32_t call)const noexcept{
+  NativeTitleMainClearState now{};const bool valid=readNativeTitleMainClearState(ram,NativeTitleManager,now);
+  std::fprintf(stderr,"[native-title-card-dim-diagnostic] stage=ui outer_begin_reject=%u active=%llu own=%u modalActive=%u poisoned=%u titleSeen=%u titleActive=%u resource=%u font=%u outer_sp=%x clear_valid=%u\n",cardDimOuterDiag_,(unsigned long long)active_,unsigned(own()),unsigned(modalActive()),unsigned(poisoned_),unsigned(titleSeen_),unsigned(titleActive_),unsigned(bool(resource_)),unsigned(bool(font_.archive)),outerSp_,unsigned(valid));
+  modal_.directCardDimDiagnostic(ram,regs,call);
+ }
+ std::optional<NativeTitleCardDimZero> zeroCardDim(std::span<const uint8_t> ram,std::span<const uint32_t,32> regs,uint32_t call)noexcept{
+  if(!modalActive()||poisoned_||titleSeen_||titleActive_||!resource_||!font_.archive)return {};return modal_.zeroCardDim(ram,regs,call);
+ }
+ bool endZeroCardDim(uint32_t sp,uint32_t ra,const NativeTitleCardDimZero& t)noexcept{return own()&&modal_.endZeroCardDim(sp,ra,t);}
+ bool endZeroCardOuter(uint32_t pc,uint32_t sp,uint32_t ra,std::span<const uint8_t> ram)noexcept{
+  NativeTitleMainClearState now{};if(!own()||poisoned_||titleSeen_||titleActive_||modal_.seen()||modal_.bad()||modal_.active()||pc!=0x27f7f4u||ra!=0x2793b0u||uint64_t(sp)+0x20u!=outerSp_||!readNativeTitleMainClearState(ram,NativeTitleManager,now)||now!=clear_||order_.sprites()||order_.glyphAttempts()||order_.textSeals())return false;
+  const auto id=active_;abortCollectors(id);active_=0;owner_={};return true; // no pending frame is synthesized
+ }
+ std::optional<NativeTitleCardDimDirect> directCardDim(std::span<const uint8_t> ram,std::span<const uint32_t,32> regs,uint32_t call)noexcept{if(!modalActive()||poisoned_||titleSeen_||titleActive_||!resource_||!font_.archive)return {};return modal_.directCardDim(ram,regs,call);}
  void cardDim(std::span<const uint8_t> ram,std::span<const uint32_t,32> gpr)noexcept{if(modalActive())modal_.cardDim(ram,gpr);}
  bool modalEnter(std::span<const uint8_t> ram,uint32_t object,uint32_t sp,uint32_t ra)noexcept{if(!own())return false;return modal_.begin(ram,object,sp,ra);}
  void modalLeave(uint32_t sp,uint32_t ra)noexcept{if(own())modal_.end(sp,ra);}
+ bool directSolidSettled()const noexcept{return modal_.directSolidSettled();}
+ bool solidSourceClaim(std::span<const uint8_t> ram,std::span<const uint32_t,32> g,uint64_t v0,uint64_t t7)noexcept{if(!modalActive()||poisoned_||titleSeen_||titleActive_||!resource_||!font_.archive)return false;return modal_.solidSourceClaim(ram,g,v0,t7);}
+ bool solidSourceResume(std::span<const uint8_t> ram,uint32_t pc,uint32_t sp,uint32_t ra,uint32_t owner,uint64_t v0,uint64_t s0,uint64_t s1)noexcept{return modalActive()&&modal_.solidSourceResume(ram,pc,sp,ra,owner,v0,s0,s1);}
+ bool solidSourceContinuation(std::span<const uint8_t> ram,uint32_t pc,uint32_t sp,uint32_t owner,uint64_t v0,uint64_t a1=0,uint64_t s0=0)noexcept{return modalActive()&&modal_.solidSourceContinuation(ram,pc,sp,owner,v0,a1,s0);}
  void modalSolid(std::span<const uint8_t> ram,uint32_t object,uint32_t arg2,uint32_t link)noexcept{if(modalActive())modal_.nativeSolid(ram,object,arg2,link);}
  void modalSprite(uint32_t pc,std::span<const uint8_t> ram,std::span<const uint32_t,32> gpr)noexcept{if(modalActive())modal_.sprite(*resource_,pc,ram,gpr);}
  void modalGlyph(std::span<const uint8_t> ram,std::span<const uint32_t,32> gpr)noexcept{if(modalActive())modal_.glyph(ram,gpr);}

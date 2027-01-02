@@ -33,9 +33,15 @@ inline std::optional<NativeLogoDirectPlan> prepareNativeLogoDirectPlan(std::span
   const uint32_t flag=nativeHudU32(ram,guest+0x1c);if(flag>1||nativeHudU32(disk,offset+0x1c)!=0)return fail("relocation_flag",guest,flag);
   NativeLogoDirectPlan plan{frame,root,cursor,cursor+16u,oldTail,guest,row,alpha,flag==0,{}};
   for(unsigned i=0;i<4;i++){const uint32_t rel=nativeHudU32(disk,offset+0x84u+i*16u);if(rel>=expectedSize||uint64_t(guest)+rel>=ram.size())return fail("relocation_range",guest,rel,i);plan.relocs[i]=guest+rel;if(nativeHudU32(ram,guest+0x84u+i*16u)!=(flag?plan.relocs[i]:rel))return fail("relocation_value",i,nativeHudU32(ram,guest+0x84u+i*16u),flag?plan.relocs[i]:rel);}
-  NativeHudRectArgs a{};a.zimAddress=guest;a.depth=0xffffu;a.alpha=alpha;a.red=a.green=a.blue=128u;a.w=a.h=a.sw=a.sh=-1;a.bindingHint=-1;a.updateBinding=1;
-  NativeHudSceneSubmission d{};d.ordinal=0;d.sourceFunction=pc;d.gameCaller=caller;d.archive=resource.archive;d.entryIndex=row;d.contentId=id;
-  if(!decodeNativeHudRect(a,d.archive->textures[row],d.rect))return fail("rect",guest);draw=std::move(d);return plan;
+   NativeHudSceneSubmission d{};d.ordinal=0;d.sourceFunction=pc;d.gameCaller=caller;d.archive=resource.archive;d.entryIndex=row;d.contentId=id;
+   const auto& texture=d.archive->textures[row];
+   // Keep only semantic material/identity on the CPU. The existing title GPU
+   // pass expands this exact direct-logo source to the authenticated full image.
+    // Keep source alpha as an unnormalized byte; normalization is logo-shader only.
+    d.rect.rgbaScale={1.f,1.f,1.f,float(alpha&255u)};
+   d.rect.texture={texture.texelOffset,texture.paletteOffset,texture.bitsPerTexel,texture.width};
+   d.rect.textureHeight=texture.height;d.rect.depth=0xffffu;
+   draw=std::move(d);return plan;
  }catch(...){return fail("exception");}
 }
 template<class Write32,class Write64> inline void commitNativeLogoDirectPlan(const NativeLogoDirectPlan& p,Write32&& w32,Write64&& w64){

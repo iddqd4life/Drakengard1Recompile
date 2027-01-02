@@ -1,10 +1,12 @@
 #pragma once
+#include "hard_native_failure.h"
 // Native live mission/briefing UI. CPU game draw arguments + live source ZIM
 // payloads only; no GS packet, framebuffer, screenshot or captured geometry.
 #include "native_hud_font.h"
 #include "native_hud_glyph_guest.h"
 #include "native_hud_alternate.h"
 #include "native_title_clear_correlation.h"
+#include "native_boot_env_target_disposition.h"
 #include "native_scene_mode.h"
 #include "native_quality_source.h"
 #include "native_menu_solids.h"
@@ -20,7 +22,7 @@ namespace drakengard {
 inline constexpr uint32_t NativeStoryObject=0x5038b8u,NativeStorySource=0x2dc71cu,NativeBriefingSource=0x2ca8b4u,NativeTitleTransferSource=0x2dc9d0u,NativeTitleCallSource=0x150364u;
 inline constexpr bool nativeTitleTransferText(int32_t phase)noexcept{return phase>0&&phase<4;}
 inline bool nativeStoryMenuEnabled()noexcept{static const bool on=[](){auto* v=std::getenv("DRAKENGARD_NATIVE_STORY_MENU");return !v||std::string_view(v)!="0";}();return on&&nativeRenderExclusive();}
-struct NativeStoryMenuFrame{uint64_t frame{},cycle{};uint32_t producer{},state{},mode{};int32_t selected{-1},row{-1},subrow{-1};std::array<uint8_t,4> clear{};std::shared_ptr<const NativeHudSceneFrame> ordered;uint32_t sprites{},glyphs{},solids{};uint16_t mapHalf{},mapWipe{},mapPromptGlyphs{};bool mapOrdered{};std::chrono::steady_clock::time_point at;bool authoredBlank{};};
+struct NativeStoryMenuFrame{uint64_t frame{},cycle{};uint32_t producer{},state{},mode{};int32_t selected{-1},row{-1},subrow{-1};std::array<uint8_t,4> clear{};std::shared_ptr<const NativeHudSceneFrame> ordered;uint32_t sprites{},glyphs{},solids{};uint16_t mapHalf{},mapWipe{},mapPromptGlyphs{};bool mapOrdered{};std::chrono::steady_clock::time_point at;bool authoredBlank{};std::optional<NativeBootEnvCommand> bootEnv;};
 class NativeStoryMenuMailbox{
  using Frame=std::shared_ptr<const NativeStoryMenuFrame>;
  std::mutex mutex_;Frame current_;uint64_t epoch_{};
@@ -130,7 +132,8 @@ public:
  void rebuild(const uint8_t* m,uint64_t q,uint32_t end)noexcept{if(nativeStoryMenuEnabled())clear_.rebuild(descriptor(m),q,end);}
  void attach(const uint8_t* m)noexcept{if(nativeStoryMenuEnabled())clear_.attach(root(m),descriptor(m));}
  void displayBegin(const uint8_t* m,uint32_t sp,uint32_t ra)noexcept{if(nativeStoryMenuEnabled())clear_.displayBegin(sp,ra,root(m));}
- void displayEnd(const uint8_t* m,uint32_t sp,uint32_t ra)noexcept{if(!nativeStoryMenuEnabled())return;try{const auto proof=clear_.displayEnd(sp,ra,root(m));if(proof&&pending_&&pendingId_==proof.candidate&&pending_->frame==proof.outer){pending_->cycle=proof.cycle;pending_->at=std::chrono::steady_clock::now();auto f=std::shared_ptr<const NativeStoryMenuFrame>(std::move(pending_));pendingId_=0;nativeStoryMenuMailbox.set(std::move(f));}else{pending_.reset();pendingId_=0;nativeStoryMenuMailbox.set({});}}catch(...){pending_.reset();nativeStoryMenuMailbox.set({});}}
+ bool bootEnvPending(uint32_t root)const noexcept{return root&&clear_.root()==root&&(clear_.traceFlags()&1u)&&pending_&&pending_->ordered&&pendingId_&&pendingId_==clear_.pendingCandidate()&&pending_->frame==pendingId_;}
+ void displayEnd(const uint8_t* m,uint32_t sp,uint32_t ra)noexcept{if(!nativeStoryMenuEnabled())return;try{const auto proof=clear_.displayEnd(sp,ra,root(m));if(proof&&pending_&&pendingId_==proof.candidate&&pending_->frame==proof.outer){auto boot=nativeBootEnvCurrentCommandForDisplayEnd(sp,ra,root(m));if(nativeBootTextJointRequested()&&nativeBootEnvDisplayClaimActive()){pending_.reset();pendingId_=0;nativeStoryMenuMailbox.set({});hardNativeMarkFatal("boot-text-joint-story-claim-conflict");return;}if((nativeBootEnvDisplayClaimActive()&&!boot)||(boot&&(!nativeBootEnvClearMatches(*boot,proof.descriptor)||pending_->clear!=boot->plan.clearRgba||!nativeBootEnvDisplayDisposition.mark(*boot,NativeBootEnvDrawable::Story)))){pending_.reset();pendingId_=0;nativeStoryMenuMailbox.set({});return;}pending_->bootEnv=boot;pending_->cycle=proof.cycle;pending_->at=std::chrono::steady_clock::now();auto f=std::shared_ptr<const NativeStoryMenuFrame>(std::move(pending_));pendingId_=0;nativeStoryMenuMailbox.set(std::move(f));}else{pending_.reset();pendingId_=0;nativeStoryMenuMailbox.set({});}}catch(...){pending_.reset();nativeStoryMenuMailbox.set({});}}
  void begin(const uint8_t* m,uint32_t sp,uint32_t ra)noexcept{if(!nativeStoryMenuEnabled())return;active_=++serial_;sp_=sp;ra_=ra;clearStart_=descriptor(m);clear_.outerBegin(active_,root(m),clearStart_);pending_.reset();pendingId_=0;inside_=seen_=title_=bad_=false;producer_=state_=mode_=object_=sprites_=glyphs_=solids_=mapPromptGlyphs_=0;draws_.clear();mapSlots_.clear();mapFrameSeen_=false;transferCalls_=transferSeals_=transferGlyphAttempts_=transferPending_=0;solidFrame_=nativeMenuSolidFrameId;titleCallEnabled_=titleCallDirect_=false;}
  bool active()const noexcept{return active_&&seen_&&!title_;}
  void title(const uint8_t* m,uint32_t object,uint32_t caller)noexcept{if(active_&&m&&object==0x504b40u&&caller==0x150848u&&m[object+0x10]==1&&m[object+0x1c]!=17){title_=true;inside_=false;}}

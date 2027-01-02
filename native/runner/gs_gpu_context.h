@@ -7,6 +7,7 @@
 #include <string>
 #include <cstdio>
 #include "native_raster_idle_service.h"
+#include "hard_native_failure.h"
 
 namespace drakengard {
 inline constexpr bool hardNativeGraphicsBuild() noexcept {
@@ -18,6 +19,7 @@ inline constexpr bool hardNativeGraphicsBuild() noexcept {
 }
 [[noreturn]] inline void hardNativeLegacyGpuForbidden(const char* stage) {
     std::fprintf(stderr,"[hard-native-legacy-gpu-forbidden] stage=%s\n",stage);
+    if(hardNativeStrictEnabled())hardNativeFail(stage,"hard native graphics prohibits legacy GPU raster");
     throw std::runtime_error(std::string("hard native graphics prohibits legacy GPU raster: ")+stage);
 }
 inline bool useGpuRaster() {

@@ -32,6 +32,27 @@ string(REPLACE "catch (const std::exception &)\n    {"
 if(runtime_fatal_devices STREQUAL runtime_reset)
     message(FATAL_ERROR "Pinned runtime memory exception contract changed")
 endif()
+# Read-only witness of dynamic/constant guest GS CSR/INTC_STAT access (all widths).
+foreach(bits IN ITEMS 8 16 32 64 128)
+    set(anchor "        return m_memory.read${bits}(vaddr);")
+    if(bits EQUAL 128)
+        set(witnessValue "uint64_t(_mm_cvtsi128_si64(value))")
+    else()
+        set(witnessValue "uint64_t(value)")
+    endif()
+    string(REPLACE "${anchor}" "        const auto value=m_memory.read${bits}(vaddr);\n        if(ctx&&drakengard::nativeBootGsStatusAddress(vaddr,${bits}/8u))drakengard::nativeBootGsStatusAccess(false,ctx->pc,getRegU32(ctx,31),vaddr,${bits}/8u,${witnessValue});\n        return value;" runtime_full_witness "${runtime_fatal_devices}")
+    if(runtime_full_witness STREQUAL runtime_fatal_devices)
+        message(FATAL_ERROR "Pinned read-only GS CSR source witness ${bits} changed")
+    endif()
+    set(runtime_fatal_devices "${runtime_full_witness}")
+    set(write_anchor "        m_memory.write${bits}(vaddr, value);")
+    string(REPLACE "${write_anchor}" "${write_anchor}\n        if(ctx&&drakengard::nativeBootGsStatusAddress(vaddr,${bits}/8u))drakengard::nativeBootGsStatusAccess(true,ctx->pc,getRegU32(ctx,31),vaddr,${bits}/8u,${witnessValue});" runtime_full_witness "${runtime_fatal_devices}")
+    if(runtime_full_witness STREQUAL runtime_fatal_devices)
+        message(FATAL_ERROR "Pinned read-only GS register write source witness ${bits} changed")
+    endif()
+    set(runtime_fatal_devices "${runtime_full_witness}")
+endforeach()
+set(runtime_fatal_devices "#include \"native_boot_full_prerequisites.h\"\n${runtime_fatal_devices}")
 include("${REPO_ROOT}/native/runner/cmake/thread_failure.cmake")
 string(REPLACE "    const uint32_t entryPc = ctx->pc;\n    targetFn(rdram, ctx, this);"
     "    const uint32_t entryPc = ctx->pc;\n    const uint32_t entryRa = getRegU32(ctx, 31);\n    const uint32_t entrySp = getRegU32(ctx, 29);\n    drakengard::diagnoseEeListEntry(entryPc, rdram, *ctx);\n    drakengard::nativeGsExperimentalRequireHealthy();\n    targetFn(rdram, ctx, this);\n    drakengard::diagnoseEeTransfer(\"dispatch\", sourcePc, entryPc, entryRa, entrySp, rdram, *ctx);"
@@ -111,7 +132,7 @@ drakengard_replace_pinned(runtime_presentation_metric
     "host valid GS upload")
 drakengard_replace_pinned(runtime_presentation_metric
     "void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)\n{"
-    "void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)\n{\n    drakengard::GsDmaCpuScope gifCpuScope((vaddr&0x1fffffffu)==0x1000a000u && (value&0x100u),ctx->pc,getRegU32(ctx,31),getRegU32(ctx,29),rdram,PS2_RAM_SIZE);"
+    "void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)\n{\n    drakengard::GsDmaCpuScope gifCpuScope((((vaddr&0x1fffffffu)==0x1000a000u)||((vaddr&0x1fffffffu)==0x10009000u&&drakengard::hardNativeIngressProvenanceEnabled())) && (value&0x100u),ctx->pc,getRegU32(ctx,31),getRegU32(ctx,29),rdram,PS2_RAM_SIZE);"
     "GIF CPU store scope")
 drakengard_replace_pinned(runtime_presentation_metric
     "                                         uint32_t chcr)\n{"

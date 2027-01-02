@@ -355,8 +355,38 @@ drakengard_replace_pinned(memory_real_status
     "water serial VIF1 job ownership")
 include("${CMAKE_CURRENT_LIST_DIR}/terrain_lineage.cmake")
 drakengard_terrain_lineage_memory(memory_real_status)
+# Strict-only serial VIF1 DIRECT provenance. Exact copied chain, no producer guesses.
+drakengard_replace_pinned(memory_real_status
+    "                    if(channelBase==0x10009000u) drakengard::waterVifBegin();"
+    "                    if(channelBase==0x10009000u) drakengard::waterVifBegin();\n                    if(channelBase==0x10009000u) drakengard::hardVifChainBegin(tagAddr,chcr);"
+    "hard VIF source actual chain start")
+drakengard_replace_pinned(memory_real_status
+    "                        if(channelBase==0x10009000u)drakengard::terrainLineageTag(physTag,tagInSPR,tp,transferTagData);"
+    "                        if(channelBase==0x10009000u)drakengard::terrainLineageTag(physTag,tagInSPR,tp,transferTagData);\n                        if(channelBase==0x10009000u)drakengard::hardVifChainTag(physTag);"
+    "hard VIF source actual tag")
+drakengard_replace_pinned(memory_real_status
+    "                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);"
+    "                            if(channelBase==0x10009000u)drakengard::hardVifChainAppend(chainBuf.size(),src,chunk,scratch,false,base2+src);\n                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);"
+    "hard VIF exact original payload span")
+drakengard_replace_pinned(memory_real_status
+    "                        chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);"
+    "                        if(channelBase==0x10009000u)drakengard::hardVifChainAppend(chainBuf.size(),tagPhys+8u,8u,tagScratch,true,localBase+tagPhys+8u);\n                        chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);"
+    "hard VIF exact actual TTE span")
+drakengard_replace_pinned(memory_real_status
+    "                            drakengard::terrainLineageChainQueue(pt.chainData.data(),pt.chainData.size(),terrainLineageEnded);"
+    "                            drakengard::terrainLineageChainQueue(pt.chainData.data(),pt.chainData.size(),terrainLineageEnded);\n                            drakengard::hardVifChainQueue(pt.chainData.data(),pt.chainData.size(),terrainLineageEnded);"
+    "hard VIF actual immutable queue association")
+drakengard_replace_pinned(memory_real_status
+    "            drakengard::TerrainLineageScope terrainLineage(p.chainData.data(),static_cast<uint32_t>(p.chainData.size()));"
+    "            drakengard::TerrainLineageScope terrainLineage(p.chainData.data(),static_cast<uint32_t>(p.chainData.size()));\n            drakengard::HardVifChainScope hardVif(p.chainData.data(),static_cast<uint32_t>(p.chainData.size()));"
+    "hard VIF actual serial process scope")
+drakengard_replace_pinned(memory_real_status
+    "            auto water=drakengard::waterVifTake(p.chainData.data(),p.chainData.size());"
+    "            auto water=drakengard::waterVifTake(p.chainData.data(),p.chainData.size());\n            drakengard::hardVifForgetThreaded(p.chainData.data());"
+    "hard VIF unsupported worker identity explicitly forgotten")
+
 file(CONFIGURE OUTPUT "${memory_file}"
-    CONTENT "#include <cstdlib>\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"ipu_diagnostic.h\"\n#include \"iop_bridge.h\"\n#include \"empty_gif_chain.h\"\n#include \"native_gs_experimental_gate.h\"\n#include \"native_water_vif1_path2.h\"\n#include \"native_title_source_trace.h\"\n${memory_real_status}" @ONLY)
+    CONTENT "#include <cstdlib>\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"ipu_diagnostic.h\"\n#include \"iop_bridge.h\"\n#include \"empty_gif_chain.h\"\n#include \"native_gs_experimental_gate.h\"\n#include \"native_water_vif1_path2.h\"\n#include \"native_title_source_trace.h\"\n#include \"hard_native_vif_path2_source.h\"\n${memory_real_status}" @ONLY)
 set_source_files_properties("${memory_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib")
 get_target_property(runtime_sources ps2_runtime SOURCES)

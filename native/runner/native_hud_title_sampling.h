@@ -7,6 +7,33 @@
 #include <cmath>
 namespace drakengard {
 struct NativeHudTitleSampling {uint32_t maskX{},maskY{};};
+inline bool nativeHudDirectLogoSource(const NativeHudSceneSubmission& d)noexcept{
+ return d.sourceFunction==0x2e1604u&&d.gameCaller==0x2e4f24u&&d.archive&&d.archive->rootIndex==1075u&&
+        d.entryIndex<128u&&!d.alternateQuad;
+}
+// Direct-logo rgbaScale.a carries the source byte, not a normalized multiplier.
+// Keep this interpretation narrow so every other submission retains the
+// normalized NativeHudRect contract.
+inline bool nativeHudDirectLogoRawAlpha(const NativeHudSceneSubmission& d,uint8_t& raw)noexcept{
+ if(!nativeHudDirectLogoSource(d))return false;
+ const float value=d.rect.rgbaScale[3];
+ if(!std::isfinite(value)||value<0.f||value>255.f||std::trunc(value)!=value)return false;
+ raw=uint8_t(value);return true;
+}
+inline bool nativeHudSemanticAlphaMatches(const NativeHudSceneSubmission& d,float observed)noexcept{
+ uint8_t raw{};
+ if(nativeHudDirectLogoSource(d))return nativeHudDirectLogoRawAlpha(d,raw)&&observed==float(raw);
+ return std::isfinite(observed)&&std::isfinite(d.rect.rgbaScale[3])&&
+        observed==d.rect.rgbaScale[3]*128.f;
+}
+// Existing quality telemetry stores thousandths of the source alpha / 128.
+// This is diagnostic metadata only; it is not used to prepare render data.
+inline int nativeHudTitleAlphaMilli(const NativeHudSceneSubmission& d)noexcept{
+ uint8_t raw{};
+ if(nativeHudDirectLogoRawAlpha(d,raw))return int(std::lround(1000.f*float(raw)/128.f));
+ return std::isfinite(d.rect.rgbaScale[3])&&d.rect.rgbaScale[3]>=0.f&&d.rect.rgbaScale[3]<=255.f/128.f?
+        int(std::lround(1000.f*d.rect.rgbaScale[3])):-1;
+}
 inline bool nativeHudTitleSamplingSpec(const NativeHudSceneSubmission& d,NativeHudTitleSampling& out)noexcept{
  if(!d.archive||d.archive->rootIndex!=1075u||d.entryIndex>=d.archive->textures.size()||d.entryIndex>=d.archive->identities.size()||!d.contentId||d.contentId!=d.archive->identities[d.entryIndex])return false;
  // Source object+3e advances through authored archive rows52..59 while
@@ -20,13 +47,16 @@ inline bool nativeHudTitleSamplingSpec(const NativeHudSceneSubmission& d,NativeH
  // fn2e1604 phase0 calls the same full-source 2a931c sprite leaf; the
  // direct replacement carries the genuine source function instead. Unlike
  // title UI crops, the logo contract is a complete original texture at 0,0.
- const bool logo=d.entryIndex<128&&!d.alternateQuad&&((d.sourceFunction==0x2a931cu&&d.gameCaller==0x2e17dcu)||(d.sourceFunction==0x2e1604u&&d.gameCaller==0x2e4f24u))&&d.rect.destination==std::array<float,4>{0,0,float(t.width),float(t.height)}&&d.rect.source==std::array<float,4>{0,0,float(t.width),float(t.height)};
+   uint8_t directLogoAlpha{};
+   const bool directLogo=nativeHudDirectLogoRawAlpha(d,directLogoAlpha)&&d.rect.destination==std::array<float,4>{}&&d.rect.source==std::array<float,4>{}&&
+       d.rect.rgbaScale[0]==1.f&&d.rect.rgbaScale[1]==1.f&&d.rect.rgbaScale[2]==1.f;
+  const bool logo=d.entryIndex<128&&!d.alternateQuad&&((d.sourceFunction==0x2a931cu&&d.gameCaller==0x2e17dcu&&d.rect.destination==std::array<float,4>{0,0,float(t.width),float(t.height)}&&d.rect.source==std::array<float,4>{0,0,float(t.width),float(t.height)})||directLogo);
  if((!original&&!logo&&!press)||d.rect.depth!=0xffffu)return false;const auto b=std::span<const uint8_t>(d.archive->bytes);if(!t.width||!t.height||(t.bitsPerTexel!=4&&t.bitsPerTexel!=8)||!nativeHudRange(t.entryOffset,0x40,b.size()))return false;
  const auto tex0=nativeHudU64(b,t.entryOffset+0x38);const auto tw=uint32_t((tex0>>26)&15),th=uint32_t((tex0>>30)&15),psm=uint32_t((tex0>>20)&63);if(tw>10||th>10||((tex0>>34)&1)!=1||((tex0>>35)&3)!=0||(psm!=(t.bitsPerTexel==4?20u:19u)))return false;
  const uint32_t wrapX=1u<<tw,wrapY=1u<<th;if(t.width>wrapX||t.height>wrapY)return false;
  // Source UV inset endpoints guarantee all nonzero taps lie in uploaded
  // texels. Never synthesize POT padding or clamp to non-POT width as repeat.
- const auto& s=d.rect.source;for(float x:s)if(!std::isfinite(x))return false;if(s[0]<0||s[1]<0||s[2]<1||s[3]<1||s[0]+s[2]>t.width||s[1]+s[3]>t.height)return false;
+  const auto& s=d.rect.source;if(!directLogo){for(float x:s)if(!std::isfinite(x))return false;if(s[0]<0||s[1]<0||s[2]<1||s[3]<1||s[0]+s[2]>t.width||s[1]+s[3]>t.height)return false;}
  out={wrapX-1,wrapY-1};return true;
 }
 struct NativeHudTitleLinearTaps {std::array<std::array<uint32_t,2>,4> xy{};uint32_t fx{},fy{};};

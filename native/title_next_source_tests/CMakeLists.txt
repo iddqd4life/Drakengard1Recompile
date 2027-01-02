@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(native_title_next_source_tests LANGUAGES CXX)
+
+enable_testing()
+add_executable(native_title_next_source_tests title_next_source_tests.cpp)
+target_compile_features(native_title_next_source_tests PRIVATE cxx_std_20)
+target_link_options(native_title_next_source_tests PRIVATE -static)
+add_test(NAME native_title_next_source_tests COMMAND native_title_next_source_tests)

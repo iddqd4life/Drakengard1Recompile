@@ -4,6 +4,7 @@
 #include "native_scene_mode.h"
 #include "native_sky_trace.h"
 #include "native_field_gradient_scene.h"
+#include "native_engine_call_trace.h"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -21,7 +22,10 @@ inline bool regularTraceEnabled() noexcept {
     static const bool on=[] { const auto* v=std::getenv("DRAKENGARD_NATIVE_GAME_RENDER_TRACE"); return v && v[0]=='1' && v[1]=='\0'; }();
     return on;
 }
-inline bool enabled() noexcept {return regularTraceEnabled()||nativeSceneContinuousEnabled();}
+inline bool enabled() noexcept {
+    return nativeEngineCallFrameTrackingEnabled(
+        regularTraceEnabled(), nativeSceneContinuousEnabled());
+}
 struct Invocation {
     uint64_t id{}; uint32_t sp{},ra{}; std::thread::id owner{};
     std::array<uint64_t,3> draws{}; uint64_t foreignDraws{}; bool capture{},verbose{};
@@ -61,7 +65,9 @@ inline uint64_t nativeGameRenderTraceBegin(uint32_t pc,uint32_t sp,uint32_t ra) 
         if(primary) {
             ++t.primaryCount;
             const bool marker=!t.captured&&captureRequested();
-            const bool continuous=nativeSceneContinuousEnabled()&&((t.primaryCount-1)%nativeSceneContinuousInterval()==0);
+            const bool continuous=nativeEngineCallContinuousCaptureEnabled(
+                nativeSceneContinuousEnabled()) &&
+                ((t.primaryCount-1)%nativeSceneContinuousInterval()==0);
             if(marker||continuous) {
                 if(marker)t.captured=true;
                 f.capture=true;f.verbose=marker||!nativeSceneContinuousEnabled();captureId=f.id;

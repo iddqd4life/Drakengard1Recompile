@@ -1372,7 +1372,7 @@ drakengard_replace_pinned(arbiter_source
 set(arbiter_file "${CMAKE_BINARY_DIR}/private_observed_GifArbiter.cpp")
 drakengard_replace_pinned(arbiter_source
     "    m_queue.push_back(std::move(pkt));"
-    "    if(unsigned(pathId)==3u) drakengard::relayGsDmaSource(data,sizeBytes,pkt.data.data());\n    if(unsigned(pathId)==2u) drakengard::relayWaterPath2(data,sizeBytes,pkt.data.data());\n    drakengard::caimVifTrace.relayGif(unsigned(pathId),data,sizeBytes,pkt.data.data());\n    if(unsigned(pathId)==1u) drakengard::relayGsKickOrigin(data,sizeBytes,pkt.data.data());\n    m_queue.push_back(std::move(pkt));"
+    "    if(unsigned(pathId)==3u) drakengard::relayGsDmaSource(data,sizeBytes,pkt.data.data());\n    if(unsigned(pathId)==2u){drakengard::relayWaterPath2(data,sizeBytes,pkt.data.data());drakengard::hardVifRelayDirect(data,sizeBytes,pkt.data.data());}\n    drakengard::caimVifTrace.relayGif(unsigned(pathId),data,sizeBytes,pkt.data.data());\n    if(unsigned(pathId)==1u) drakengard::relayGsKickOrigin(data,sizeBytes,pkt.data.data());\n    m_queue.push_back(std::move(pkt));"
     "GIF source copied buffer identity")
 file(CONFIGURE OUTPUT "${arbiter_file}"
     CONTENT "#include \"gs_frontend_profile.h\"\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"native_water_vif1_path2.h\"\n#include \"native_title_cutover.h\"\n${arbiter_source}" @ONLY)
@@ -1433,7 +1433,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/vu_liveness.cmake")
 # Actual VIF1 DIRECT and pending-image chunk scopes; synthetic GIF header stays unowned.
 drakengard_replace_pinned(vif_source
     "                submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);"
-    "                { drakengard::WaterVifPath2Scope waterPath(data+pos,qwCount*16,data+pos,qwCount*16,0,cmd,truncated);\n                  submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl); }"
+    "                { drakengard::WaterVifPath2Scope waterPath(data+pos,qwCount*16,data+pos,qwCount*16,0,cmd,truncated);drakengard::HardVifDirectScope hardVif(data,sizeBytes,pos,cmd,qwCount*16,truncated);\n                  submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl); }"
     "water VIF1 actual DIRECT source")
 drakengard_replace_pinned(vif_source
     "            submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, m_vif1PendingPath2DirectHl);"

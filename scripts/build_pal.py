@@ -31,7 +31,22 @@ def main():
     parser.add_argument("--skip-prepare", action="store_true")
     parser.add_argument("--skip-translate", action="store_true")
     parser.add_argument("--skip-package", action="store_true")
+    parser.add_argument(
+        "--native-model",
+        action="store_true",
+        help="enable the experimental native renderer source cuts",
+    )
+    parser.add_argument(
+        "--hard-native-graphics",
+        action="store_true",
+        help=(
+            "build a separate build/native-hard runner with legacy GS CPU raster "
+            "compiled out and no-fallback ingress guards"
+        ),
+    )
     args = parser.parse_args()
+    if args.hard_native_graphics and not args.native_model:
+        parser.error("--hard-native-graphics requires --native-model")
     if args.offline and not args.deps:
         parser.error("--offline requires --deps DIR")
     if args.deps and not args.deps.is_dir():
@@ -77,7 +92,9 @@ def main():
         if not (shutil.which(cc) and shutil.which(cxx)):
             parser.error("Add a C/C++ compiler (clang or gcc) to PATH")
     tools = build_root(ROOT, windows) / "ps2recomp-tools"
-    native = build_root(ROOT, windows) / "native"
+    native = build_root(ROOT, windows) / (
+        "native-hard" if args.hard_native_graphics else "native"
+    )
     if not args.skip_prepare:
         run(sys.executable, "scripts/prepare_pal.py", iso)
     common = [
@@ -140,6 +157,10 @@ def main():
         native_args.append("-DCMAKE_EXE_LINKER_FLAGS=-Wl,--stack,8388608")
     if args.offline and windows:
         native_args.append("-DPS2X_OFFLINE_FFMPEG_DIR=" + (args.deps / "ffmpeg").resolve().as_posix())
+    if args.native_model:
+        native_args.append("-DDRAKENGARD_NATIVE_MODEL=ON")
+    if args.hard_native_graphics:
+        native_args.append("-DDRAKENGARD_HARD_NATIVE_GRAPHICS=ON")
     run("cmake", "-S", source, "-B", native, *common, *native_args)
     run(
         "cmake",

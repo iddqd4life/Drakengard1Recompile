@@ -1,4 +1,5 @@
 #pragma once
+#include "hard_native_failure.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -111,6 +112,11 @@ public:
 
     void syncNow() {
         std::lock_guard lock(syncMutex);
+        // A persistent mirror already in flight resolves before the fatal
+        // latch; no new write can start or complete after that latch.
+        std::unique_lock failureGate(hardNativeFailureState.gate,std::defer_lock);
+        if(hardNativeStrictEnabled())failureGate.lock();
+        if(hardNativeFailureFatal())return;
         // Never mirror a fail-stop experimental run to any persistent slot.
         const char* skip=std::getenv("DRAKENGARD_NATIVE_GS_EXPERIMENTAL_SKIP");
         if(skip&&skip[0]=='1'&&skip[1]=='\0')return;

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace drakengard {
@@ -140,6 +141,28 @@ template<class ReadWord> inline bool nativeHudDigitSourceMatches(uint32_t pc,uin
  pack=base;return true;
 }
 
+// Immutable after source capture/join. These are observed original semantic
+// arguments and receipts, NOT draw vertices and NOT a GPU authorization.
+// A raster owner must validate the geometric relationship independently.
+// Observed receipts and a truly retired source are disjoint proof kinds.
+enum class NativePausePanelSourceKind:uint32_t { ObservedCornerReceipts=1, DirectSemanticSource=2 };
+struct NativePausePanelDirectSource {
+    uint32_t authoredWidth{},authoredHeight{};
+    uint32_t claimPc{},callPc{},entryRa{},setupSkipPc{},resumePc{},parentSp{};
+    uint32_t tailBefore{},tailAfter{},allocatorBefore{},allocatorAfter{};
+};
+struct NativePausePanelEvidence {
+    NativePausePanelSourceKind sourceKind{NativePausePanelSourceKind::ObservedCornerReceipts};
+    std::optional<NativePausePanelDirectSource> directSource;
+    uint64_t frameId{}, generation{}, contentId{};
+    uint32_t ordinal{}, caller{}, branch{}, root{}, seal{}, depth{}, test{};
+    uint32_t originalAngleBits{}, reducedAngleBits{}, scaleBits{}, receiptMask{};
+    uint32_t sourceWidth{}, sourceHeight{}, textureAddress{}, panelSp{};
+    int32_t pivotX{}, pivotY{}, left{}, top{}, right{}, bottom{};
+    std::array<int32_t,4> inputX{}, inputY{}, storeX{}, storeY{}, returnX{}, returnY{};
+    std::array<uint32_t,4> returnPc{}, parentSp{}, storeAddressX{}, storeAddressY{};
+};
+
 struct NativeHudSceneSubmission {
     uint32_t ordinal{}, sourceFunction{}, gameCaller{}, entryIndex{};
     uint64_t contentId{};
@@ -154,6 +177,7 @@ struct NativeHudSceneSubmission {
     std::shared_ptr<const AerialPlan> aerialPlan;
     std::array<float,4> pausePanelX{},pausePanelY{};
     uint32_t pausePanelTest{}; // typed fn26F9D8 simple map only
+    std::optional<NativePausePanelEvidence> pausePanelEvidence;
 };
 
 // Actual special-effect sprite has source ALPHA48 and TEST51001 (alpha

@@ -2,6 +2,7 @@
 // PRIVATE PROPOSAL: actual GS parser/frontend/host receipt diagnostics. No
 // GS raster changes, no native presentation switch or omission authorization.
 #include "native_title_source_trace.h"
+#include "native_hud_title_sampling.h"
 #include "gs_capture_trace_meta.h"
 #include "gs_progressive_transfer.h"
 #include "runtime/gs/gs_types.h"
@@ -18,7 +19,10 @@ inline bool nativeTitleRawVertexMatches(const NativeHudSceneSubmission& d,unsign
  const float x=quad?float(ordinal&1u):float(ordinal),y=quad?float(ordinal>>1):float(ordinal);const auto& dst=d.rect.destination;float px=dst[0]+x*dst[2],py=dst[1]+y*dst[3];
  if(quad){px=std::trunc(dst[0]+(d.alternateAnchorOffset[0]+x*dst[2])*d.alternateScaleXY[0]);py=std::trunc(dst[1]+(d.alternateAnchorOffset[1]+y*dst[3])*d.alternateScaleXY[1]);if(d.alternateRotate){const float dx=px-dst[0],dy=py-dst[1],cs=std::cos(d.alternateAngle),sn=std::sin(d.alternateAngle);px=std::trunc(cs*dx+sn*dy+dst[0]);py=std::trunc(-sn*dx+cs*dy+dst[1]);}}
  const auto& src=d.rect.source;const float u=16.f*(src[0]+(x?src[2]-.5f:.5f)),w=16.f*(src[1]+(y?src[3]-.5f:.5f));const auto& rgba=d.rect.rgbaScale;
- return v.x==px+1728.f&&v.y==py+1808.f&&v.z==d.rect.depth&&v.u==u&&v.v==w&&v.r==rgba[0]*128.f&&v.g==rgba[1]*128.f&&v.b==rgba[2]*128.f&&v.a==rgba[3]*128.f;
+  // This remains the existing observational GS receipt comparison. Reading
+  // direct-logo alpha as its source byte does not authorize or prove native
+  // GPU execution and does not add packet/GS processing.
+  return v.x==px+1728.f&&v.y==py+1808.f&&v.z==d.rect.depth&&v.u==u&&v.v==w&&v.r==rgba[0]*128.f&&v.g==rgba[1]*128.f&&v.b==rgba[2]*128.f&&nativeHudSemanticAlphaMatches(d,float(v.a));
 }
 inline bool nativeTitleExactClear(const GSPrimitiveBatch& b,NativeTitleClearDescriptor& out)noexcept{const auto& c=b.state.context;const auto& p=b.state.prim;if(!nativeTitleExactMainContext(c)||c.xyoffset.ofx||c.xyoffset.ofy||c.test!=0x30000u||b.state.scanmsk||b.vertexCount!=2||p.type!=GS_PRIM_SPRITE||p.tme||p.abe||p.fst||b.vertices[0].x||b.vertices[0].y||b.vertices[0].z||b.vertices[1].x!=640||b.vertices[1].y!=480||b.vertices[1].z)return false;const auto& a=b.vertices[0];const auto& d=b.vertices[1];if(a.r!=d.r||a.g!=d.g||a.b!=d.b||a.a!=d.a||a.q!=d.q)return false;const uint64_t rgbaq=uint64_t(a.r)|(uint64_t(a.g)<<8)|(uint64_t(a.b)<<16)|(uint64_t(a.a)<<24)|(uint64_t(std::bit_cast<uint32_t>(a.q))<<32);out={1,640,480,rgbaq};return nativeTitleClearDescriptorValid(out);}
 inline NativeTitleProgressiveMailbox nativeTitleProgressiveMailbox;

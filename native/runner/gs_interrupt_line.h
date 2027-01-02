@@ -8,6 +8,8 @@ class GsInterruptLine {
     uint32_t previous{};
     bool pending{};
 public:
+    uint32_t previousAsserted()const noexcept{return previous;}
+    bool undelivered()const noexcept{return pending;}
     bool observe(uint64_t csr,uint64_t imr,bool intcEnabled) {
         const uint32_t asserted=uint32_t(csr)&~uint32_t(imr>>8)&31;
         pending|=(asserted&~previous)!=0;

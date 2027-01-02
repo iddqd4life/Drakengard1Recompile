@@ -15,6 +15,8 @@
 #include "native_field_blur_scene.h"
 #include "native_particle_lines.h"
 #include <chrono>
+#include <algorithm>
+#include <functional>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +52,8 @@ struct NativeFieldSceneStage {
     std::shared_ptr<const NativeSkySunFrame> sun;
     std::shared_ptr<const NativePauseSimpleFrame> pauseSimple;
     std::optional<NativeFieldEnvPlan> nativeEnv; // exact authored field source; optional proof only
+    uint32_t pausePrimaryOwner{}; // actual joined kind-3 primary object, only for panel lease
+    uint64_t pauseLoadingStamp{};
     bool coherent() const noexcept {
         if(pause&&(pause->primary!=frameId||!pause->coherent()))return false;
         if(pauseSimple&&(pause||pauseSimple->primary!=frameId||!pauseSimple->coherent()))return false;
@@ -89,6 +93,54 @@ struct NativeFieldScenePublished:NativeFieldSceneStage {
     }
 };
 
+// Same semantic pause ownership across committed immutable frames. Physical
+// OT roots are distinct source identities: they are *not* merged here.
+// Every intermediate commit gets checked, and the final admission separately
+// requires the exact pinned root to equal the current root.
+inline bool nativePausePanelScope(const NativeFieldSceneStage& a,const NativeFieldSceneStage& b)noexcept{
+    if(a.pausePrimaryOwner!=0x3b4c20u||b.pausePrimaryOwner!=a.pausePrimaryOwner||a.pauseLoadingStamp!=b.pauseLoadingStamp||(a.pauseLoadingStamp&1u)||!a.pauseSimple||!b.pauseSimple||
+       a.pauseSimple->branch==1||b.pauseSimple->branch!=a.pauseSimple->branch||
+       b.pauseSimple->selection!=a.pauseSimple->selection||b.pauseSimple->compassExpected!=a.pauseSimple->compassExpected||
+       b.pauseSimple->generation<=a.pauseSimple->generation||b.pauseSimple->generation-a.pauseSimple->generation!=1||
+       b.frameId<=a.frameId||a.cinematicMapBypass||b.cinematicMapBypass||
+       !a.terrain||!b.terrain||a.terrain->sourceEmptyConfirmed!=b.terrain->sourceEmptyConfirmed||
+       a.skyAsset!=b.skyAsset||a.waterAsset!=b.waterAsset||a.clearRgba!=b.clearRgba||
+       bool(a.nativeEnv)!=bool(b.nativeEnv)||(a.nativeEnv&&a.nativeEnv->sourceIdentity!=b.nativeEnv->sourceIdentity))return false;
+    const auto& av=a.terrain->viewport;const auto& bv=b.terrain->viewport;
+    if(av.x!=bv.x||av.y!=bv.y||av.width!=bv.width||av.height!=bv.height)return false;
+    // Actual immutable original KVM identities, independent of changing
+    // visible draw subsets/LODs within the same resource set. The importer
+    // bounds resources to eight; no new allocation on the game thread.
+    const auto resources=[](const NativeTerrainSceneFrame& f,std::array<const NativeTerrainSceneResource*,8>& out){
+        size_t used=0;for(const auto& d:f.draws){const auto* r=d.resource.get();if(!r)return false;
+            if(std::find(out.begin(),out.begin()+used,r)!=out.begin()+used)continue;
+            if(used==out.size())return false;out[used++]=r;}
+        std::sort(out.begin(),out.begin()+used,std::less<const NativeTerrainSceneResource*>{});
+        return used!=0||f.sourceEmptyConfirmed;
+    };
+    std::array<const NativeTerrainSceneResource*,8> ar{},br{};
+    if(!resources(*a.terrain,ar)||!resources(*b.terrain,br)||ar!=br)return false;
+    // At most the one map panel and the optional compass. Compare the exact
+    // frozen material bytes only when their independently checked source
+    // identity/address match and the wrapper is freshly copied.
+    const auto panels=[](const NativePauseSimpleFrame& f,std::array<const NativeHudSceneSubmission*,2>& out){
+        size_t n=0;for(const auto& d:f.draws.draws)if(d.sourceFunction==0x26f9d8u){
+            if(n==out.size())return false;out[n++]=&d;}
+        return n==1u+size_t(f.compassExpected);
+    };
+    std::array<const NativeHudSceneSubmission*,2> ap{},bp{};
+    if(!panels(*a.pauseSimple,ap)||!panels(*b.pauseSimple,bp))return false;
+    for(size_t i=0;i<ap.size();++i){
+        if(!ap[i]&&!bp[i])continue;if(!ap[i]||!bp[i])return false;
+        const auto& x=*ap[i];const auto& y=*bp[i];
+        if(x.gameCaller!=y.gameCaller||x.contentId!=y.contentId||!x.archive||!y.archive||!x.pausePanelEvidence||!y.pausePanelEvidence||
+           x.pausePanelEvidence->textureAddress!=y.pausePanelEvidence->textureAddress||
+           x.pausePanelEvidence->sourceWidth!=y.pausePanelEvidence->sourceWidth||x.pausePanelEvidence->sourceHeight!=y.pausePanelEvidence->sourceHeight||
+           (x.archive!=y.archive&&(x.archive->rootIndex!=y.archive->rootIndex||x.archive->identities!=y.archive->identities||x.archive->bytes!=y.archive->bytes)))return false;
+    }
+    return true;
+}
+
 // No render caller reads the separate latest() values. Stage then actor
 // commit publishes one immutable bundle; partial, wrong-frame or foreign
 // transactions cannot replace the last valid bundle. A reader retaining
@@ -96,7 +148,7 @@ struct NativeFieldScenePublished:NativeFieldSceneStage {
 class NativeFieldScenePublication {
     mutable std::mutex mutex_;
     std::optional<NativeFieldSceneStage> pending_;
-    uint64_t lastAttempt_{},invalidatedThrough_{};
+    uint64_t lastAttempt_{},invalidatedThrough_{},pauseScopeEpoch_{};
     std::thread::id producer_{};
     std::shared_ptr<const NativeFieldScenePublished> latest_;
     enum class Reject : unsigned { StageOwner, StageStale, StageCoherence, CommitNoPending, CommitOwner, CommitStale, CommitCoherence, ImpostorCapture, PublishedCoherence, Exception, Count };
@@ -107,7 +159,7 @@ class NativeFieldScenePublication {
     }
     void forget() noexcept {pending_.reset();}
     void invalidate(uint64_t id) noexcept {
-        if(id>invalidatedThrough_)invalidatedThrough_=id;
+        if(id>invalidatedThrough_){invalidatedThrough_=id;++pauseScopeEpoch_;}
     }
     // A single EE producer owns the lifetime of this publication. Retaining
     // producer identity after commit prevents foreign/stale calls, including
@@ -118,6 +170,42 @@ class NativeFieldScenePublication {
         return producer_==caller;
     }
 public:
+    using PauseClock=std::chrono::steady_clock;
+    class PausePanelLease {
+        friend class NativeFieldScenePublication;
+        const NativeFieldScenePublication* owner_{};
+        std::shared_ptr<const NativeFieldScenePublished> publication_;
+        uint64_t epoch_{};
+        PausePanelLease(const NativeFieldScenePublication* owner,std::shared_ptr<const NativeFieldScenePublished> p,uint64_t epoch)noexcept:owner_(owner),publication_(std::move(p)),epoch_(epoch){}
+    public:
+        PausePanelLease()=default;
+        const auto& publication()const noexcept{return publication_;}
+        explicit operator bool()const noexcept{return owner_&&publication_&&epoch_;}
+    };
+    struct PausePanelLeaseAdmission {
+        bool accepted{},rootCurrent{},queued{};uint64_t currentFrame{};
+        bool permitsActualFrame(const PausePanelLease& lease,uint64_t actualFrame,uint64_t lastPresented)const noexcept{
+            return accepted&&rootCurrent&&lease&&actualFrame==lease.publication()->frameId&&actualFrame>=lastPresented&&actualFrame<=currentFrame;
+        }
+    };
+    static bool pausePanelFresh(const std::shared_ptr<const NativeFieldScenePublished>& p,PauseClock::time_point now)noexcept{
+        return p&&p->pausePrimaryOwner==0x3b4c20u&&!(p->pauseLoadingStamp&1u)&&p->pauseSimple&&p->pauseSimple->branch!=1&&now>=p->publishedAt&&now-p->publishedAt<=std::chrono::milliseconds(250);
+    }
+    PausePanelLease acquirePausePanel(PauseClock::time_point now=PauseClock::now())const noexcept{
+        try{std::lock_guard lock(mutex_);if(!pauseScopeEpoch_||!pausePanelFresh(latest_,now)||latest_->frameId<=invalidatedThrough_)return {};
+            return PausePanelLease(this,latest_,pauseScopeEpoch_);
+        }catch(...){return {};}
+    }
+    PausePanelLeaseAdmission admitPausePanel(const PausePanelLease& lease,PauseClock::time_point now=PauseClock::now())const noexcept{
+        try{std::lock_guard lock(mutex_);
+            if(!lease||lease.owner_!=this||lease.epoch_!=pauseScopeEpoch_||!pausePanelFresh(lease.publication_,now)||!pausePanelFresh(latest_,now)||
+               lease.publication_->frameId<=invalidatedThrough_||latest_->frameId<lease.publication_->frameId||
+               latest_->pauseSimple->generation<lease.publication_->pauseSimple->generation)return {};
+            // Root must be exact for actual UI draw; keep a pending exact
+            // candidate across a different current root only to poll it.
+            return {true,latest_->pauseSimple->root==lease.publication_->pauseSimple->root,latest_!=lease.publication_,latest_->frameId};
+        }catch(...){return {};}
+    }
     bool stage(NativeFieldSceneStage field) noexcept {
         try {
             std::lock_guard lock(mutex_);
@@ -128,6 +216,7 @@ public:
                 logReject(Reject::StageStale,field.frameId);if(pending_&&pending_->frameId==field.frameId){invalidate(field.frameId);forget();}
                 return false;
             }
+            if(pending_)++pauseScopeEpoch_; // superseded uncommitted transaction has no continuity proof
             forget();lastAttempt_=field.frameId;
             if(!field.coherent()){logReject(Reject::StageCoherence,field.frameId);invalidate(field.frameId);return false;}
             // Staging a valid newer frame is not itself a reason to hide the
@@ -160,6 +249,7 @@ public:
                 auto frame=std::make_shared<const NativeFieldScenePublished>(NativeFieldScenePublished{
                     std::move(field),std::move(actors),std::chrono::steady_clock::now(),std::move(impostor),captureImpostor});
                 if(!frame->coherent()){logReject(Reject::PublishedCoherence,id,actorCount,nativeActorWorldDrawCount(*frame->actors));invalidate(id);return false;}
+                if(!latest_||!nativePausePanelScope(*latest_,*frame))++pauseScopeEpoch_;
                 latest_=std::move(frame);return true;
             }catch(...){logReject(Reject::Exception,id,actorCount);invalidate(id);return false;}
         }catch(...){return false;}

@@ -3,6 +3,7 @@
 #include "ee_failure_diagnostic.h"
 #include "ee_progress_diagnostic.h"
 #include "gs_interrupt_line.h"
+#include "native_boot_full_prerequisites.h"
 #include "runtime/ee_scheduler.h"
 #include <array>
 
@@ -28,6 +29,7 @@ public:
                           << std::dec << " count=" << gsInterrupts << '\n';
             scheduler.dispatchIrq(false,0);
         }
+        drakengard::nativeBootGsWitnessLine(gsInterrupt.previousAsserted(),gsInterrupt.undelivered());
     }
 };
 

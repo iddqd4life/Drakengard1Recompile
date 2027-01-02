@@ -1,5 +1,6 @@
 #pragma once
 #include "native_scene_mode.h"
+#include "hard_native_failure.h"
 #include "gs_capture_trace_mode.h"
 #include "capture/gs_capture_stop_gate.h"
 #include <atomic>
@@ -34,7 +35,7 @@ inline bool nativeGsExperimentalTainted() noexcept {
     return nativeGsExperimentalState.tainted.load(std::memory_order_acquire);
 }
 inline bool nativeGsExperimentalFatal() noexcept {
-    return nativeGsExperimentalState.fatal.load(std::memory_order_acquire);
+    return hardNativeFailureFatal()||nativeGsExperimentalState.fatal.load(std::memory_order_acquire);
 }
 inline bool nativeGsExperimentalArmed() noexcept {
     return nativeGsExperimentalState.armed.load(std::memory_order_acquire);
@@ -59,6 +60,7 @@ inline void nativeGsExperimentalFail(const char* reason,uint32_t violation=0) no
         nativeGsExperimentalState.stop(nativeGsExperimentalState.stopOwner);
 }
 inline void nativeGsExperimentalRequireHealthy() {
+    hardNativeRequireHealthy();
     if(nativeGsExperimentalFatal())throw std::runtime_error("native GS isolated experiment stopped");
 }
 inline uint64_t nativeGsExperimentalClockNs() noexcept {

@@ -17,6 +17,7 @@
 #include "ee_write_watch.h"
 #include "native_save_dir.h"
 #include "native_gs_experimental_gate.h"
+#include "hard_native_failure.h"
 #include "reference_trace.h"
 #include <exception>
 #include <iostream>
@@ -200,6 +201,12 @@ int slotFromFileName(const std::filesystem::path& path) {
 }
 
 void setDefaultEnvironment(bool iniMode) {
+#if defined(DRAKENGARD_HARD_NATIVE_GRAPHICS) && DRAKENGARD_HARD_NATIVE_GRAPHICS
+    // Hard-native boot admission must not enable the legacy CPU GS worker by default.
+    constexpr const char* defaultCpuGsWorker = "0";
+#else
+    constexpr const char* defaultCpuGsWorker = "1";
+#endif
 #ifdef _WIN32
     if (iniMode) {
         _putenv_s("DRAKENGARD_VIRTUAL_PAD", "1");
@@ -207,7 +214,7 @@ void setDefaultEnvironment(bool iniMode) {
         std::cerr.unsetf(std::ios_base::unitbuf);
     }
     if (!std::getenv("DRAKENGARD_INTERNAL_SCALE")) _putenv_s("DRAKENGARD_INTERNAL_SCALE", "1");
-    if (!std::getenv("DRAKENGARD_CPU_GS_WORKER")) _putenv_s("DRAKENGARD_CPU_GS_WORKER", "1");
+    if (!std::getenv("DRAKENGARD_CPU_GS_WORKER")) _putenv_s("DRAKENGARD_CPU_GS_WORKER", defaultCpuGsWorker);
     if (!std::getenv("DRAKENGARD_GS_DIRECT_TINY")) _putenv_s("DRAKENGARD_GS_DIRECT_TINY", "1");
     if (!std::getenv("DRAKENGARD_VU_FAST_BLOCK")) _putenv_s("DRAKENGARD_VU_FAST_BLOCK", "1");
 #else
@@ -217,7 +224,7 @@ void setDefaultEnvironment(bool iniMode) {
         std::cerr.unsetf(std::ios_base::unitbuf);
     }
     if (!std::getenv("DRAKENGARD_INTERNAL_SCALE")) setenv("DRAKENGARD_INTERNAL_SCALE", "1", 1);
-    if (!std::getenv("DRAKENGARD_CPU_GS_WORKER")) setenv("DRAKENGARD_CPU_GS_WORKER", "1", 1);
+    if (!std::getenv("DRAKENGARD_CPU_GS_WORKER")) setenv("DRAKENGARD_CPU_GS_WORKER", defaultCpuGsWorker, 1);
     if (!std::getenv("DRAKENGARD_GS_DIRECT_TINY")) setenv("DRAKENGARD_GS_DIRECT_TINY", "1", 1);
     if (!std::getenv("DRAKENGARD_VU_FAST_BLOCK")) setenv("DRAKENGARD_VU_FAST_BLOCK", "1", 1);
 #endif
@@ -297,7 +304,8 @@ void drakengard::syncActiveNativeSaveFiles() {
 int main(int argc, char** argv) {
     drakengard::trace::enableFromEnv();
     const auto base = std::filesystem::absolute(argv[0]).parent_path();
-    const auto configPath = base / "config" / "Drakengard.ini";
+    const auto configRoot = environmentPath("DRAKENGARD_CONFIG_ROOT").value_or(base);
+    const auto configPath = configRoot / "config" / "Drakengard.ini";
     drakengard::config::setActiveConfigPath(configPath);
     const bool iniMode = argc == 1;
     drakengard::config::ConfigManager configManager;
@@ -352,7 +360,7 @@ int main(int argc, char** argv) {
 
     if (iniMode) {
         std::string error;
-        if (!configManager.load(base, true, &error)) {
+        if (!configManager.load(configRoot, true, &error)) {
             std::cerr << "Could not load config/Drakengard.ini: " << error << '\n';
             return 2;
         }
@@ -364,7 +372,7 @@ int main(int argc, char** argv) {
         elfPath = base / config.firmware.bootElf;
         isoPath = base / config.firmware.iso;
         volume = config.volume;
-        if (const auto card = drakengard::config::resolveSafeActiveCard(base, config.activeCard)) {
+        if (const auto card = drakengard::config::resolveSafeActiveCard(configRoot, config.activeCard)) {
             if (slotFromFileName(*card)) {
                 if (!nativeSaveDir) nativeSaveDir = card->parent_path();
             } else if (!nativeSaveDir && !looksLikeRawCard(*card)) {
@@ -372,7 +380,7 @@ int main(int argc, char** argv) {
             }
         }
     } else if (argc == 2 || argc == 3) {
-        configManager.load(base, false);
+        configManager.load(configRoot, false);
         config = configManager.snapshot();
         elfPath = argv[1];
         isoPath = argc == 3 ? std::filesystem::path(argv[2]) : PS2Runtime::getIoPaths().cdImage;
@@ -387,7 +395,7 @@ int main(int argc, char** argv) {
     if (!nativeSlotExplicit)
         nativeSlot = config.activeSlot > 0 ? config.activeSlot : 1;
     ActionBindingRuntime actionBindings;
-    const auto configDir = base / "config";
+    const auto configDir = configRoot / "config";
     refreshActionBindings(actionBindings, configDir, config.controls.active, config.controls.activeProfile().device);
     drakengard::configurePerfOverlay(config.perfOverlay);
     configManager.addListener([&](const drakengard::config::DrakengardConfig& cfg) {
@@ -467,6 +475,7 @@ int main(int argc, char** argv) {
                !samePath(save,cwd/"saves")||!samePath(save.parent_path(),cwd))
                 throw std::runtime_error("Experimental GS omission requires a private hidden battlefield run and copied saves");
         }
+        drakengard::hardNativeCheckWorkerConfiguration();
         auto nativeSaves = std::make_unique<drakengard::NativeSaveFiles>(*nativeSaveDir, nativeSlot);
         paths.mcRoot = nativeSaves->stagingRoot();
         std::cerr << "[native-saves] saves=" << nativeSaves->savesDirectory()
@@ -477,10 +486,14 @@ int main(int argc, char** argv) {
         auto runtime = std::make_unique<PS2Runtime>();
         struct ExperimentalStopRegistration {
             explicit ExperimentalStopRegistration(PS2Runtime* owner) {
-                if(drakengard::nativeGsExperimentalRequested())
-                    drakengard::nativeGsExperimentalInstallStop(owner,[](void* p) noexcept {if(p)static_cast<PS2Runtime*>(p)->requestStop();});
+                auto stop=[](void* p) noexcept {if(p)static_cast<PS2Runtime*>(p)->requestStop();};
+                if(drakengard::nativeGsExperimentalRequested())drakengard::nativeGsExperimentalInstallStop(owner,stop);
+                if(drakengard::hardNativeStrictEnabled())drakengard::hardNativeInstallStop(owner,stop);
             }
-            ~ExperimentalStopRegistration(){if(drakengard::nativeGsExperimentalRequested())drakengard::nativeGsExperimentalInstallStop(nullptr,nullptr);}
+            ~ExperimentalStopRegistration(){
+                if(drakengard::hardNativeStrictEnabled())drakengard::hardNativeInstallStop(nullptr,nullptr);
+                if(drakengard::nativeGsExperimentalRequested())drakengard::nativeGsExperimentalInstallStop(nullptr,nullptr);
+            }
         } experimentalStop(runtime.get());
         struct Diagnostics {
             unsigned frames{};
@@ -569,6 +582,7 @@ int main(int argc, char** argv) {
         drakengard::trace::checkpoint(7);
         drakengard::dumpEeWatchedWrites();
         if (!drakengard::nativeGsExperimentalTainted() && !drakengard::nativeGsExperimentalFatal()) diagnostics.capture.saveFinal(runtime->gs());
+        if (drakengard::hardNativeFailureFatal()) { std::cerr << "[hard-native-fail-stop] strict run failed without post-fault save or legacy readback\n"; return 6; }
         if (drakengard::nativeGsExperimentalFatal()) { std::cerr << "[native-gs-experimental] fail-stop: isolated run ended without save or legacy readback\n"; return 6; }
         std::cerr << "Diagnostic run ended; this is not a playable-port acceptance result\n";
         return 5;
